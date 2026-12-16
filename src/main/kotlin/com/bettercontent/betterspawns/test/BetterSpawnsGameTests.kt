@@ -9,6 +9,7 @@ import com.bettercontent.betterspawns.kit.KitApplicator
 import com.bettercontent.betterspawns.kit.KitSlot
 import com.bettercontent.betterspawns.respawn.PersonalRespawnPoint
 import com.bettercontent.betterspawns.respawn.PersonalRespawnService
+import com.bettercontent.betterspawns.respawn.RecoveryCache
 import com.bettercontent.betterspawns.respawn.RecoveryCustody
 import com.bettercontent.betterspawns.respawn.RecoveryRecordData
 import com.bettercontent.betterspawns.respawn.RespawnMarker
@@ -75,6 +76,45 @@ object BetterSpawnsGameTests {
             helper.assertTrue(RecoveryCustody.secureForScout(player)?.record === record,
                 "Retry must not transfer the same gear a second time")
         }
+        helper.succeed()
+    }
+
+    @JvmStatic
+    @GameTest(template = "empty")
+    fun deathScoutUsesIsolatedMarkerWithoutBlockingSharedRespawn(helper: GameTestHelper) {
+        // Clear the entire nearby support band, independent of the generated terrain.
+        val feet = BlockPos(4, 32, 4)
+        for (block in BlockPos.betweenClosed(feet.offset(-4, -5, -4), feet.offset(4, 4, 4))) {
+            helper.setBlock(block, Blocks.AIR)
+        }
+        val pos = helper.absolutePos(feet)
+        val point = PersonalRespawnPoint(helper.level.dimension().location().toString(), pos.x, pos.y, pos.z)
+        helper.setBlock(feet.below(), Blocks.STONE)
+        val scout = testPlayer(helper)
+        val other = testPlayer(helper)
+        other.connection = net.minecraft.server.network.ServerGamePacketListenerImpl(
+            helper.level.server, net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND), other)
+        for (player in listOf(scout, other)) {
+            PersonalRespawnService.setRespawnPoint(player, point)
+            player.persistentData.putBoolean(OnboardingIntegration.ONBOARDING_COMPLETE_TAG, true)
+        }
+        scout.inventory.setItem(0, ItemStack(Items.DIAMOND, 17))
+        scout.health = 0f
+        RecoveryCustody.beginEpisode(scout)
+        scout.persistentData.putLong(RecoveryCustody.FINAL_TICK, helper.level.server.overworld().gameTime - 21)
+        val record = RecoveryCustody.secureForScout(scout)?.record
+            ?: throw GameTestAssertException("An isolated marker must support Scout recovery")
+        val cachePos = record.pages.single()
+        helper.assertTrue(cachePos == pos, "Expected cache directly on the marker at $pos, found $cachePos")
+        PersonalRespawnService.handleRespawn(other)
+        helper.assertTrue(other.blockPosition() == pos.above(), "Shared respawn must land above the cache")
+        helper.assertTrue(PersonalRespawnService.getRespawnPoint(other) == point, "Landing must not move the marker")
+        helper.assertTrue(PersonalRespawnService.validateOnboardingRespawnPoint(other, point.copy(y = pos.y + 1)) == null,
+            "A new spawn must not replace the cache with a marker")
+        helper.assertBlockPresent(RespawnMarker.BLOCK.get(), feet.below())
+        val shell = helper.level.getBlockEntity(pos) as? RecoveryCache.CacheEntity
+        helper.assertTrue(shell?.recoveryId == record.id && shell.getItem(0).count == 17 && scout.inventory.getItem(0).isEmpty,
+            "Shared respawn must preserve access to the transferred gear")
         helper.succeed()
     }
 

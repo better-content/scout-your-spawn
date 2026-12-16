@@ -71,7 +71,7 @@ object ClientForgeEvents {
                     SelectionMode.PROGRESSION -> Unit
                 }
             } else if (ClassSelectionState.selectionMode == SelectionMode.NONE) {
-                ClassSelectionState.showNotice("Press Shift+K here to set your spawn and begin.")
+                ClassSelectionState.showNotice("Press Shift+${ClientModEvents.openClassMenuKey.translatedKeyMessage.string} here to set your spawn and begin.")
             } else if (ClassSelectionState.hasSelectionOptions()) {
                 openSelectionScreen(mc)
             } else {

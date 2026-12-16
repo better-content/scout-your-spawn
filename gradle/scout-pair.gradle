@@ -1,0 +1,33 @@
+// Nonshipping paired fixture. Run ./gradlew classes in better-gameplay-notices and
+// better-deaths-door first, then from better-spawns:
+// ./gradlew --no-daemon -I gradle/scout-pair.gradle -Pforge_version=47.4.22 headlessGameTest
+// Door needs Forge 47.4.22+ and MixinExtras 0.5.4. Use mapped development classes, not release jars.
+gradle.projectsEvaluated {
+    def p = gradle.rootProject
+    def providers = ['better-deaths-door', 'better-gameplay-notices'].collect { repo ->
+        def root = p.file("../${repo}/build")
+        p.tasks.register('scoutFixture' + repo.replace('-', ''), Zip) { archive ->
+            archive.destinationDirectory.set(p.layout.buildDirectory.dir('scout-test-providers'))
+            archive.archiveFileName.set("${repo}.jar")
+            archive.from(new File(root, 'classes/java/main'))
+            archive.from(new File(root, 'resources/main'))
+            if (repo == 'better-deaths-door') {
+                archive.from(new File(root, 'tmp/compileJava/better_deaths_door.refmap.json'))
+            }
+        }
+    }
+    def extras = p.configurations.detachedConfiguration(p.dependencies.create('io.github.llamalad7:mixinextras-forge:0.5.4'))
+    extras.transitive = false
+    p.tasks.matching { it.name == 'runGameTestServer' }.configureEach { run ->
+        run.classpath += p.files(providers, extras)
+        run.args '--mixin.config', 'better_deaths_door.mixins.json'
+        run.doLast {
+            def log = new File(run.workingDir, 'logs/latest.log').text
+            for (scenario in ['direct', 'retry']) {
+                if (!log.contains("Running test batch 'scout-${scenario}:")) {
+                    throw new GradleException("Paired Scout ${scenario} test did not run")
+                }
+            }
+        }
+    }
+}

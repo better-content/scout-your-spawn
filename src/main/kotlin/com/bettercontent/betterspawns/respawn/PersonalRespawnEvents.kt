@@ -119,7 +119,7 @@ object PersonalRespawnEvents {
                                         )
                                         ClassSelectorNetwork.CHANNEL.send(
                                             PacketDistributor.PLAYER.with { player },
-                                            SelectionNoticePacket("Scout in spectator, then press Shift+K to set your new spawn.", false)
+                                            SelectionNoticePacket("Scout in spectator, then hold Shift and press your Open Better Spawns key to set your new spawn.", false)
                                         )
                                     }
                                     Command.SINGLE_SUCCESS

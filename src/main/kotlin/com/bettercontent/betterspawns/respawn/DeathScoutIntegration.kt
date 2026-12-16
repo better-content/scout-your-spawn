@@ -6,6 +6,7 @@ import com.bettercontent.betterspawns.integration.DoorBridgeAvailability
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
 import com.bettercontent.betterspawns.network.RequestOpenMenuPacket
 import com.bettercontent.betterspawns.network.ScoutStatusPacket
+import com.mojang.logging.LogUtils
 import net.minecraft.network.chat.Component
 import net.minecraft.network.protocol.game.ServerboundClientCommandPacket
 import net.minecraft.server.level.ServerPlayer
@@ -16,9 +17,15 @@ import net.minecraftforge.eventbus.api.EventPriority
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.network.PacketDistributor
 import java.util.UUID
+import java.util.WeakHashMap
 
 /** Loaded only with Better Death's Door; it owns no native death/drop interception. */
 object DeathScoutIntegration {
+    private val log = LogUtils.getLogger()
+    private data class Retry(val episode: UUID, val due: Long, val remaining: Int)
+    // Only the original dead player may retry. No persisted intent or transfer to a clone.
+    private val retries = WeakHashMap<ServerPlayer, Retry>()
+
     fun register() {
         // An installed older Door may lack the bridge; leave native deaths unchanged.
         if (DoorBridgeAvailability.available()) MinecraftForge.EVENT_BUS.register(this)
@@ -33,8 +40,30 @@ object DeathScoutIntegration {
 
     @SubscribeEvent
     fun tick(event: TickEvent.ServerTickEvent) {
-        if (event.phase != TickEvent.Phase.END || event.server.tickCount % 20 != 0) return
-        event.server.playerList.players.forEach { if (RevivalManager.isFinalized(it)) sendEligibility(it) }
+        if (event.phase != TickEvent.Phase.END) return
+        val advertise = event.server.tickCount % 20 == 0
+        if (!advertise && retries.isEmpty()) return
+        val now = event.server.overworld().gameTime
+        // A successful attempt replaces an entry in PlayerList during this loop.
+        for (player in event.server.playerList.players.toList()) {
+            val retry = retries[player]
+            if (retry == null) {
+                if (advertise && RevivalManager.isFinalized(player)) sendEligibility(player)
+            } else if (now >= retry.due) {
+                retries.remove(player)
+                if (player.connection.isAcceptingMessages && player.connection.player === player &&
+                    player.persistentData.hasUUID(RecoveryCustody.EPISODE) &&
+                    player.persistentData.getUUID(RecoveryCustody.EPISODE) == retry.episode) {
+                    attempt(player, retry.episode, retry.remaining)
+                }
+            }
+        }
+    }
+
+    @SubscribeEvent
+    fun logout(event: PlayerEvent.PlayerLoggedOutEvent) {
+        val player = event.entity as? ServerPlayer ?: return
+        retries.remove(player)
     }
 
     @SubscribeEvent
@@ -104,6 +133,11 @@ object DeathScoutIntegration {
     }
 
     fun request(player: ServerPlayer, episode: UUID) {
+        if (retries[player]?.episode == episode) return
+        attempt(player, episode, 2)
+    }
+
+    private fun attempt(player: ServerPlayer, episode: UUID, retriesLeft: Int) {
         val tag = player.persistentData
         if (!RevivalManager.isFinalized(player) || !player.isDeadOrDying ||
             !RecoveryCustody.eligible(player) || !RecoveryCustody.nativeDeathSettled(player) ||
@@ -125,14 +159,24 @@ object DeathScoutIntegration {
             return
         }
         tag.putLong(RecoveryCustody.LAST_ATTEMPT, now)
-        if (runCatching { RecoveryCustody.secureForScout(player) }.getOrNull() == null) {
+        val custody = runCatching { RecoveryCustody.secureForScout(player) }
+            .onFailure { log.warn("Scout recovery check failed for episode $episode", it) }
+        if (custody.getOrNull() == null) {
             if (tag.getBoolean(RecoveryCustody.FAILED)) {
                 val location = tag.getString(RecoveryCustody.LOCATION)
                 if (location.isNotEmpty()) player.sendSystemMessage(Component.literal(
                     "Scout stopped safely. Any items already moved are in the public cache: $location"))
                 reject(player, episode, "Scout custody failed closed; normal Respawn remains available.", false)
+            } else if (retriesLeft > 0 && !tag.getBoolean(RecoveryCustody.READY) &&
+                !tag.hasUUID(RecoveryCustody.RECOVERY)) {
+                // Retry only before any debit. REQUESTED is reserved for a verified transfer,
+                // so a disconnect or an ordinary respawn cannot inherit queued work.
+                retries[player] = Retry(episode, now + 20, retriesLeft - 1)
+                ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
+                    ScoutStatusPacket(episode, true, true))
             } else {
-                reject(player, episode, "No safe recovery site yet; normal Respawn remains available.")
+                reject(player, episode, if (custody.isFailure) "Scout recovery check failed. See server log."
+                    else "Scout couldn't secure a recovery cache. Retry or use Respawn.")
             }
             return
         }
@@ -148,10 +192,13 @@ object DeathScoutIntegration {
             connection.handleClientCommand(ServerboundClientCommandPacket(
                 ServerboundClientCommandPacket.Action.PERFORM_RESPAWN))
         } catch (failure: Exception) {
-            if (connection.player === player) { // respawn did not replace the connection's player
-                tag.remove(RecoveryCustody.REQUESTED)
-                reject(player, episode, "Scouting could not begin; custody remains safe. Retry or use Respawn.")
-            }
+            log.warn("Native respawn failed during Scout for episode $episode", failure)
+        }
+        // Native respawn is synchronous but can also return without replacing the player.
+        // Don't leave both buttons locked. READY keeps a retry from taking the gear twice.
+        if (connection.player === player) {
+            tag.remove(RecoveryCustody.REQUESTED)
+            reject(player, episode, "Scout couldn't respawn you. Retry or use Respawn.")
         }
     }
 

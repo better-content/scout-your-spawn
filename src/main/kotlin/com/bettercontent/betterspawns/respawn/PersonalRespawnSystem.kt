@@ -144,6 +144,8 @@ object PersonalRespawnService {
         // shared-spawn entry. Resolve the destination before clearing the saved spawn.
         val destination = previousSpawn?.let { resolveLevel(player.server, it.dim) }
         if (previousSpawn != null && destination == null) return false
+        // Forge can veto a game-mode change. Keep the existing spawn intact in that case.
+        if (!player.isSpectator && !player.setGameMode(GameType.SPECTATOR)) return false
         (getRespawnPoint(player) ?: previousSpawn)?.let { old ->
             player.persistentData.put(PREVIOUS_POINT, net.minecraft.nbt.CompoundTag().apply {
                 putString(RESPAWN_DIM_TAG, old.dim); putInt(RESPAWN_X_TAG, old.x)
@@ -152,10 +154,10 @@ object PersonalRespawnService {
         }
         clearRespawnPoint(player)
         player.persistentData.putBoolean(RESELECT_SPAWN_TAG, true)
-        player.setGameMode(GameType.SPECTATOR)
         if (previousSpawn != null && destination != null) {
-            player.teleportTo(destination, previousSpawn.x + 0.5, previousSpawn.y.toDouble(),
-                previousSpawn.z + 0.5, player.yRot, player.xRot)
+            val feet = BlockPos(previousSpawn.x, previousSpawn.y, previousSpawn.z)
+            val entry = if (destination.getBlockState(feet).`is`(RecoveryCache.BLOCK.get())) feet.above() else feet
+            player.teleportTo(destination, entry.x + 0.5, entry.y.toDouble(), entry.z + 0.5, player.yRot, player.xRot)
         } else {
             val overworld = player.server.overworld()
             val spawn = overworld.sharedSpawnPos
@@ -242,6 +244,7 @@ object PersonalRespawnService {
     private fun resolveRespawnPoint(level: ServerLevel, requestedPoint: PersonalRespawnPoint): PersonalRespawnPoint? {
         val origin = clampFeetPos(level, BlockPos(requestedPoint.x, requestedPoint.y, requestedPoint.z))
         val target = findFirstSolidFeetPos(level, origin) ?: return null
+        if (overlapsCache(level, target)) return null
         return PersonalRespawnPoint(dimensionId(level), target.x, target.y, target.z)
     }
 
@@ -263,7 +266,11 @@ object PersonalRespawnService {
         return null
     }
 
+    private fun overlapsCache(level: ServerLevel, feet: BlockPos): Boolean =
+        (-1..1).any { level.getBlockState(feet.above(it)).`is`(RecoveryCache.BLOCK.get()) }
+
     private fun prepareRespawnSite(level: ServerLevel, feetPos: BlockPos): Boolean {
+        check(!overlapsCache(level, feetPos)) { "Choose a spawn clear of the recovery cache." }
         val basePos = feetPos.below()
         val headPos = feetPos.above()
         var changed = false
@@ -291,10 +298,18 @@ object PersonalRespawnService {
     private fun teleportPlayerToRespawnPoint(server: MinecraftServer, player: ServerPlayer, point: PersonalRespawnPoint) {
         val level = resolveLevel(server, point.dim) ?: player.serverLevel()
         val feetPos = BlockPos(point.x, point.y, point.z)
-        // Always ensure the marker, even when a legacy crying-obsidian site is already safe.
-        // Only this player's stored coordinate is upgraded; never scan the world for old markers.
-        prepareRespawnSite(level, feetPos)
-        player.teleportTo(level, point.x + 0.5, point.y.toDouble(), point.z + 0.5, player.yRot, player.xRot)
+        val landing = if (overlapsCache(level, feetPos)) {
+            // A failed Scout or another owner of this marker can still respawn here.
+            // Keep vanilla's landing if there isn't room to stand on the cache.
+            if (!level.getBlockState(feetPos).`is`(RecoveryCache.BLOCK.get()) ||
+                !level.isInWorldBounds(feetPos.above(2)) || !level.getBlockState(feetPos.above()).isAir ||
+                !level.getBlockState(feetPos.above(2)).isAir) return
+            feetPos.above()
+        } else {
+            prepareRespawnSite(level, feetPos)
+            feetPos
+        }
+        player.teleportTo(level, landing.x + 0.5, landing.y.toDouble(), landing.z + 0.5, player.yRot, player.xRot)
         RespawnTaskScheduler.schedule(server, 1) {
             playRespawnSoundForPlayer(server, player, point)
             spawnRespawnParticlesForPlayer(server, player, point)

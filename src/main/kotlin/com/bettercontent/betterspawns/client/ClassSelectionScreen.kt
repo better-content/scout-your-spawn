@@ -217,7 +217,7 @@ class ClassSelectionScreen(private val kits: List<ClassKit>) : Screen(Component.
         y += 12
         y += renderWrappedBlock(
             gui,
-            Component.literal("1. Choose and lock a class. 2. Scout in spectator, reopen with K, and lock your respawn. 3. Press Begin once or Shift+K to confirm."),
+            Component.literal("1. Choose and lock a class. 2. Scout in spectator, reopen with ${ClientModEvents.openClassMenuKey.translatedKeyMessage.string}, and lock your respawn. 3. Press Begin once or Shift+${ClientModEvents.openClassMenuKey.translatedKeyMessage.string} to confirm."),
             innerX,
             y,
             innerWidth,

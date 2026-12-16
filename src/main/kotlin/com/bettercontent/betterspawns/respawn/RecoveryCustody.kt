@@ -13,6 +13,8 @@ import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.item.ItemStack
+import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.phys.shapes.CollisionContext
 import net.minecraftforge.fml.ModList
 import top.theillusivec4.curios.api.CuriosApi
 import java.util.UUID
@@ -266,7 +268,7 @@ object RecoveryCustody {
 
     private fun findPlaces(level: ServerLevel, origin: BlockPos, count: Int): List<BlockPos>? {
         val selected = ArrayList<BlockPos>(count)
-        // Death column first, then rings. Visit nearest valid Y in both directions.
+        // Prefer nearby floors, then the old marker itself, before distant caves or rooftops.
         val low = level.minBuildHeight + 1
         val high = level.maxBuildHeight - 2
         if (low > high) return null
@@ -277,21 +279,34 @@ object RecoveryCustody {
                 if (distance != 0 && start + distance <= high) add(start + distance)
             }
         }
-        for (radius in 0..4) for (dx in -radius..radius) for (dz in -radius..radius) {
-            if (maxOf(abs(dx), abs(dz)) != radius || radius == 0) continue
-            // Do not put a cache in the old spawn's feet/head space: native respawn
-            // site preparation could otherwise clear the recovery shell.
-            val x = origin.x + dx; val z = origin.z + dz
-            for (y in heights) {
-                val feet = BlockPos(x, y, z)
-                val below = feet.below()
-                if (!level.hasChunkAt(feet) || !level.hasChunkAt(below)) break
-                if (!level.getBlockState(feet).isAir || !level.getBlockState(feet.above()).isAir) continue
-                if (!level.getBlockState(below).isFaceSturdy(level, below, Direction.UP)) continue
-                selected += feet
-                if (selected.size == count) return selected
+        fun searchNeighbors(ys: List<Int>) {
+            for (radius in 1..4) for (dx in -radius..radius) for (dz in -radius..radius) {
+                if (maxOf(abs(dx), abs(dz)) != radius) continue
+                val column = origin.offset(dx, 0, dz)
+                if (!level.hasChunkAt(column)) continue
+                for (y in ys) {
+                    val feet = column.atY(y)
+                    if (!level.getBlockState(feet).isAir || !level.getBlockState(feet.above()).isAir) continue
+                    val below = feet.below()
+                    if (!level.getBlockState(below).isFaceSturdy(level, below, Direction.UP)) continue
+                    selected += feet
+                    if (selected.size == count) return
+                }
             }
         }
-        return null
+        val (near, distant) = heights.partition { abs(it - origin.y) <= 4 }
+        searchNeighbors(near)
+        if (selected.size == count) return selected
+
+        // The saved position is the air block directly above the marker. Never box in
+        // someone sharing the spawn, or replace a previous recovery cache.
+        val base = level.getBlockState(origin.below())
+        if ((base.`is`(RespawnMarker.BLOCK.get()) || base.`is`(Blocks.CRYING_OBSIDIAN)) &&
+            level.getBlockState(origin).isAir && level.getBlockState(origin.above()).isAir &&
+            level.isUnobstructed(RecoveryCache.BLOCK.get().defaultBlockState(), origin, CollisionContext.empty())) {
+            selected += origin
+        }
+        if (selected.size < count) searchNeighbors(distant)
+        return selected.takeIf { it.size == count }
     }
 }
