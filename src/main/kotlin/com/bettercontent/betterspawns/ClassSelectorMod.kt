@@ -2,6 +2,8 @@ package com.bettercontent.betterspawns
 
 import com.bettercontent.betterspawns.kit.KitApplicator
 import com.bettercontent.betterspawns.integration.OnboardingIntegration
+import com.bettercontent.betterspawns.integration.DoorBridgeAvailability
+import com.bettercontent.betterspawns.respawn.RecoveryCustody
 import com.bettercontent.betterspawns.integration.OnboardingVisibilitySync
 import com.bettercontent.betterspawns.embark.SelectionDataRepository
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
@@ -88,6 +90,10 @@ object ServerEvents {
             return
         }
 
+        if (RecoveryCustody.watching(player)) {
+            if (DoorBridgeAvailability.available()) return // Door's login handler resumes the episode.
+            player.persistentData.remove(RecoveryCustody.WATCH)
+        }
         if (PersonalRespawnService.isReselectingSpawn(player)) {
             player.setGameMode(GameType.SPECTATOR)
             ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, RequestOpenMenuPacket(true))

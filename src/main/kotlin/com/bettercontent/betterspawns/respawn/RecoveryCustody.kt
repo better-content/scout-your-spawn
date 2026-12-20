@@ -4,7 +4,6 @@ import com.bettercontent.betterspawns.ClassSelectorScope
 import com.mojang.logging.LogUtils
 import com.bettercontent.betterspawns.integration.OnboardingIntegration
 import net.minecraft.core.BlockPos
-import net.minecraft.core.Direction
 import net.minecraft.core.NonNullList
 import net.minecraft.core.registries.Registries
 import net.minecraft.nbt.CompoundTag
@@ -13,12 +12,9 @@ import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.item.ItemStack
-import net.minecraft.world.level.block.Blocks
-import net.minecraft.world.phys.shapes.CollisionContext
 import net.minecraftforge.fml.ModList
 import top.theillusivec4.curios.api.CuriosApi
 import java.util.UUID
-import kotlin.math.abs
 
 /** Scout-only transfer of items still held *after* native final-death/drop callbacks. */
 object RecoveryCustody {
@@ -33,7 +29,6 @@ object RecoveryCustody {
     const val DEATH_Z = "better_spawns:death_z"
     const val FINAL_TICK = "better_spawns:final_tick"
     const val FAILED = "better_spawns:scout_custody_failed"
-    const val LAST_ATTEMPT = "better_spawns:scout_last_attempt"
     const val SCOUT_ORIGIN = "better_spawns:scout_origin"
 
     private val log = LogUtils.getLogger()
@@ -41,10 +36,19 @@ object RecoveryCustody {
                               val clear: () -> Unit)
     data class Result(val record: RecoveryRecordData.Record?)
 
+    // Only the server's native respawn handoff sets this, never ordinary spectators.
+    const val WATCH = com.bettercontent.betterdeathsdoor.DeathSpectator.WATCH
+    fun watching(player: ServerPlayer): Boolean = player.persistentData.getBoolean(WATCH)
+
+    fun copyWatchEpisode(old: ServerPlayer, next: ServerPlayer) {
+        for (key in listOf(WATCH, EPISODE, DEATH_DIM, DEATH_X, DEATH_Y, DEATH_Z, FINAL_TICK, SCOUT_ORIGIN))
+            old.persistentData.get(key)?.let { next.persistentData.put(key, it.copy()) }
+    }
+
     fun eligible(player: ServerPlayer): Boolean =
         ClassSelectorScope.isActiveIn(player.server) && OnboardingIntegration.hasCompletedOnboarding(player) &&
             PersonalRespawnService.hasRespawnPoint(player) && !player.server.isHardcore &&
-            !player.isSpectator && !player.isCreative
+            (!player.isSpectator || watching(player)) && !player.isCreative
 
     /** FinalDeath notification only: no item/block/custody changes before native drops complete. */
     fun beginEpisode(player: ServerPlayer) {
@@ -62,7 +66,7 @@ object RecoveryCustody {
             putInt("x", previous.x); putInt("y", previous.y); putInt("z", previous.z)
         })
         tag.remove(RECOVERY); tag.remove(LOCATION); tag.remove(REQUESTED); tag.remove(READY)
-        tag.remove(FAILED); tag.remove(LAST_ATTEMPT)
+        tag.remove(FAILED)
     }
 
     fun previousSpawn(player: ServerPlayer): PersonalRespawnPoint? {
@@ -72,57 +76,52 @@ object RecoveryCustody {
         return PersonalRespawnPoint(tag.getString("dimension"), tag.getInt("x"), tag.getInt("y"), tag.getInt("z"))
     }
 
-    fun nativeDeathSettled(player: ServerPlayer): Boolean =
-        player.persistentData.hasUUID(EPISODE) &&
-            player.server.overworld().gameTime - player.persistentData.getLong(FINAL_TICK) >= 20
-
     /** A failed site leaves the ordinary dead player and native Respawn path untouched. */
     fun secureForScout(player: ServerPlayer): Result? {
         val tag = player.persistentData
-        if (!eligible(player) || !player.isDeadOrDying || !nativeDeathSettled(player) ||
-            tag.getBoolean(FAILED) ||
-            tag.getString(DEATH_DIM) != player.serverLevel().dimension().location().toString()) return null
+        val spectator = watching(player) && player.isSpectator && player.isAlive
+        if (!eligible(player) || !tag.hasUUID(EPISODE) || tag.getBoolean(FAILED)) return null
+        if (!spectator && (!player.isDeadOrDying ||
+            tag.getString(DEATH_DIM) != player.serverLevel().dimension().location().toString())) return null
         val previous = previousSpawn(player) ?: return null
         val dim = ResourceLocation.tryParse(previous.dim) ?: return null
         val level = player.server.getLevel(ResourceKey.create(Registries.DIMENSION, dim)) ?: return null
         val origin = BlockPos(previous.x, previous.y, previous.z)
-        if (!level.isInWorldBounds(origin) || !level.isInWorldBounds(origin.above())) return null
         val data = RecoveryRecordData.get(player.server)
         if (tag.getBoolean(READY)) {
             val record = if (tag.hasUUID(RECOVERY)) data.records[tag.getUUID(RECOVERY)] else null
             if (tag.hasUUID(RECOVERY) && record == null && tag.getUUID(RECOVERY) !in data.emptied) return null
-            if (record != null && !repairShells(level, record)) return null
             return Result(record) // idempotent retry; never collect player slots again
         }
+        // Forge invalidates capabilities when the dead entity is removed, before the
+        // death-screen click. Keep them available through the final slot readback only.
+        val revive = player.isRemoved && ModList.get().isLoaded("curios")
+        if (revive) player.reviveCaps()
+        return try {
+            transferRetainedItems(player, level, origin, data)
+        } finally {
+            if (revive) player.invalidateCaps()
+        }
+    }
+
+    private fun transferRetainedItems(player: ServerPlayer, level: ServerLevel, origin: BlockPos,
+                                      data: RecoveryRecordData): Result? {
+        val tag = player.persistentData
         val allSlots = gatherInventorySlots(player)
         val sourceIndices = allSlots.indices.filter { !allSlots[it].stack.isEmpty }
         val sources = sourceIndices.map(allSlots::get)
         if (sources.isEmpty()) { tag.putBoolean(READY, true); return Result(null) }
-        // Load only the old spawn's chunk. Other pages may use already-loaded neighbors;
-        // if no safe site exists, leave the retained inventory untouched and allow Respawn.
-        level.getChunkAt(origin)
-        val places = findPlaces(level, origin, (sources.size + 53) / 54) ?: return null
+        // Every page shares the saved feet position directly on the old marker.
+        val places = List((sources.size + 53) / 54) { origin }
         val id = UUID.randomUUID()
         // Pages begin empty: never put still-held player items in authoritative SavedData.
         val inventoryPages = List(places.size) { NonNullList.withSize(54, ItemStack.EMPTY) }
-        val record = RecoveryRecordData.Record(id, player.uuid, previous.dim, places, inventoryPages)
-        val created = mutableListOf<BlockPos>()
-        try {
-            data.keep(record)
-            places.forEachIndexed { index, pos ->
-                check(level.getBlockState(pos).isAir && level.setBlockAndUpdate(pos,
-                    RecoveryCache.BLOCK.get().defaultBlockState()))
-                created += pos
-                val cache = level.getBlockEntity(pos) as? RecoveryCache.CacheEntity ?: error("Missing recovery shell")
-                cache.identify(id, index)
-            }
-        } catch (failure: Exception) {
-            // No inventory source has been touched; removing an empty record is safe.
-            created.forEach { pos -> if (level.getBlockEntity(pos) is RecoveryCache.CacheEntity)
-                level.removeBlock(pos, false) }
-            data.forgetFailedCommit(id)
-            return null
-        }
+        val record = RecoveryRecordData.Record(id, player.uuid, level.dimension().location().toString(), places, inventoryPages)
+        level.setBlockAndUpdate(origin, RecoveryCache.BLOCK.get().defaultBlockState())
+        // Never debit items without a shell. A shared marker may already serve another record.
+        val cache = level.getBlockEntity(origin) as? RecoveryCache.CacheEntity ?: return null
+        data.keep(record)
+        if (cache.recoveryId == null) cache.identify(id, 0)
 
         // Persist non-extractable original-slot evidence before any debit. Minecraft's player
         // and SavedData files are not saved atomically; this does not promise crash safety.
@@ -132,8 +131,7 @@ object RecoveryCustody {
         // This flag is set before the first debit; any uncertain mutation fails Scout closed.
         tag.putBoolean(FAILED, true)
         tag.putUUID(RECOVERY, id)
-        val first = places.first()
-        tag.putString(LOCATION, "${record.dimension} ${first.x} ${first.y} ${first.z}")
+        tag.putString(LOCATION, "${record.dimension} ${origin.x} ${origin.y} ${origin.z}")
         val attempted = mutableSetOf<Int>()
         var complete = true
         for ((index, source) in sources.withIndex()) {
@@ -201,10 +199,7 @@ object RecoveryCustody {
                 else "partial or unverifiable source transfer", player.server.overworld().gameTime)
             data.touch()
             tag.remove(READY)
-            if (record.empty()) created.forEach { pos ->
-                if ((level.getBlockEntity(pos) as? RecoveryCache.CacheEntity)?.recoveryId == id)
-                    level.removeBlock(pos, false)
-            }
+            if (record.empty() && cache.recoveryId == id) level.removeBlock(origin, false)
             log.error("Scout custody FAILED CLOSED: episode {}, player {}, record {}, location {}; opaque audit retained for manual reconciliation; native Respawn remains available",
                 tag.getUUID(EPISODE), player.uuid, id, tag.getString(LOCATION))
             return null
@@ -221,21 +216,6 @@ object RecoveryCustody {
         if (remaining.isEmpty) return original.copy()
         if (!ItemStack.isSameItemSameTags(original, remaining) || remaining.count > original.count) return null
         return original.copy().also { it.count = original.count - remaining.count }
-    }
-
-    private fun repairShells(level: ServerLevel, record: RecoveryRecordData.Record): Boolean {
-        if (record.dimension != level.dimension().location().toString()) return false
-        record.pages.forEachIndexed { index, pos ->
-            if (!level.hasChunkAt(pos) || !level.hasChunkAt(pos.below())) return false
-            val existing = level.getBlockEntity(pos) as? RecoveryCache.CacheEntity
-            if (existing?.recoveryId == record.id && existing.page == index) return@forEachIndexed
-            if (!level.getBlockState(pos).isAir || !level.getBlockState(pos.below())
-                    .isFaceSturdy(level, pos.below(), Direction.UP)) return false
-            if (!level.setBlockAndUpdate(pos, RecoveryCache.BLOCK.get().defaultBlockState())) return false
-            val restored = level.getBlockEntity(pos) as? RecoveryCache.CacheEntity ?: return false
-            restored.identify(record.id, index)
-        }
-        return true
     }
 
     private fun gatherInventorySlots(player: ServerPlayer): List<Source> {
@@ -264,49 +244,5 @@ object RecoveryCustody {
             }
         }
         return sources
-    }
-
-    private fun findPlaces(level: ServerLevel, origin: BlockPos, count: Int): List<BlockPos>? {
-        val selected = ArrayList<BlockPos>(count)
-        // Prefer nearby floors, then the old marker itself, before distant caves or rooftops.
-        val low = level.minBuildHeight + 1
-        val high = level.maxBuildHeight - 2
-        if (low > high) return null
-        val start = origin.y.coerceIn(low, high)
-        val heights = buildList {
-            for (distance in 0..maxOf(start - low, high - start)) {
-                if (start - distance >= low) add(start - distance)
-                if (distance != 0 && start + distance <= high) add(start + distance)
-            }
-        }
-        fun searchNeighbors(ys: List<Int>) {
-            for (radius in 1..4) for (dx in -radius..radius) for (dz in -radius..radius) {
-                if (maxOf(abs(dx), abs(dz)) != radius) continue
-                val column = origin.offset(dx, 0, dz)
-                if (!level.hasChunkAt(column)) continue
-                for (y in ys) {
-                    val feet = column.atY(y)
-                    if (!level.getBlockState(feet).isAir || !level.getBlockState(feet.above()).isAir) continue
-                    val below = feet.below()
-                    if (!level.getBlockState(below).isFaceSturdy(level, below, Direction.UP)) continue
-                    selected += feet
-                    if (selected.size == count) return
-                }
-            }
-        }
-        val (near, distant) = heights.partition { abs(it - origin.y) <= 4 }
-        searchNeighbors(near)
-        if (selected.size == count) return selected
-
-        // The saved position is the air block directly above the marker. Never box in
-        // someone sharing the spawn, or replace a previous recovery cache.
-        val base = level.getBlockState(origin.below())
-        if ((base.`is`(RespawnMarker.BLOCK.get()) || base.`is`(Blocks.CRYING_OBSIDIAN)) &&
-            level.getBlockState(origin).isAir && level.getBlockState(origin.above()).isAir &&
-            level.isUnobstructed(RecoveryCache.BLOCK.get().defaultBlockState(), origin, CollisionContext.empty())) {
-            selected += origin
-        }
-        if (selected.size < count) searchNeighbors(distant)
-        return selected.takeIf { it.size == count }
     }
 }

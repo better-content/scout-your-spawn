@@ -1,6 +1,9 @@
 package com.bettercontent.betterspawns.client
 
 import com.bettercontent.betterdeathsdoor.client.DeathRecapOverlay
+import com.bettercontent.betterdeathsdoor.client.DeathSpectatorHud
+import net.minecraft.client.gui.screens.Screen
+import net.minecraftforge.event.TickEvent
 import com.bettercontent.betterdeathsdoor.client.ScoutDeathAction
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
 import com.bettercontent.betterspawns.network.ScoutRequestPacket
@@ -51,6 +54,11 @@ object ScoutDeathClient : ScoutDeathAction {
     private var registered = false
     private var requestState = ScoutRequestState()
     private val closed = LinkedHashSet<UUID>()
+    private var entering: UUID? = null
+    private var watch: ScoutStatusPacket? = null
+    private var releaseKey = false
+    private var awaitingChoice = false
+    private var sawSpectator = false
 
     fun register() {
         if (registered) return
@@ -58,26 +66,98 @@ object ScoutDeathClient : ScoutDeathAction {
         // The death screen can be temporarily replaced (e.g. the quit confirmation).
         // Retire the episode on actual player replacement, not on a screen change.
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.Clone::class.java) {
-            retireEpisode()
+            if (entering == null && watch == null) retireEpisode()
         }
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.LoggingOut::class.java) {
+            disconnected()
+        }
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, TickEvent.ClientTickEvent::class.java, ::tick)
         registered = true
     }
 
     fun receive(packet: ScoutStatusPacket) {
         val mc = Minecraft.getInstance()
-        if (mc.player == null || !mc.player!!.isDeadOrDying || mc.level == null ||
+        // FinalDeath can send the offer before vanilla sends the death screen and health.
+        if (mc.player == null || mc.level == null ||
             mc.level!!.levelData.isHardcore || packet.episode in closed) return
+        if (packet.watching) {
+            if (watch != null && watch?.episode != packet.episode) return
+            if (watch == null) {
+                sawSpectator = false
+                DeathSpectatorHud.start(ClientModEvents.openClassMenuKey.translatedKeyMessage.string, packet.impulse)
+                if (mc.screen is DeathScreen && mc.player?.isAlive == true) mc.setScreen(null)
+            }
+            watch = packet
+            entering = null
+            awaitingChoice = false
+            releaseKey = true
+            return
+        }
+        if (watch?.episode == packet.episode || (entering == packet.episode && !packet.available && packet.error.isEmpty())) {
+            entering = null
+            watch = null
+            DeathSpectatorHud.stop()
+            retireEpisode()
+            return
+        }
+        if (entering == packet.episode && packet.error.isNotEmpty()) {
+            entering = null
+            DeathSpectatorHud.stop()
+        }
         requestState.receive(packet)
     }
 
+    private fun tick(event: TickEvent.ClientTickEvent) {
+        if (event.phase != TickEvent.Phase.END) return
+        val mc = Minecraft.getInstance()
+        val player = mc.player ?: return
+        val active = watch
+        if (active != null && player.isAlive && player.isSpectator) sawSpectator = true
+        if (active != null && sawSpectator && (player.isDeadOrDying || !player.isSpectator)) {
+            // An operator or another mod can end a watch without a choice packet.
+            watch = null
+            DeathSpectatorHud.stop()
+            retireEpisode()
+            return
+        }
+        if (active == null) {
+            val screen = mc.screen as? DeathScreen ?: return
+            val offer = requestState.status ?: return
+            if (entering != null || !player.isDeadOrDying || offer.error.isNotEmpty() || offer.location.isNotEmpty() ||
+                ClientModEvents.openClassMenuKey.isUnbound) return
+            val id = requestState.begin() ?: return
+            entering = id
+            DeathSpectatorHud.prepare(screen)
+            ClassSelectorNetwork.CHANNEL.sendToServer(ScoutRequestPacket(id, ScoutRequestPacket.Action.WATCH))
+            return
+        }
+        val key = ClientModEvents.openClassMenuKey
+        DeathSpectatorHud.tick(active.available, if (awaitingChoice) "Waiting for server…" else active.error)
+        var clicked = false
+        while (key.consumeClick()) clicked = true
+        if (releaseKey || mc.screen != null || !player.isSpectator || awaitingChoice) {
+            releaseKey = key.isDown
+            return
+        }
+        if (!clicked) return
+        val relocate = Screen.hasShiftDown()
+        if (relocate && !active.available) return
+        awaitingChoice = true
+        val action = if (relocate) ScoutRequestPacket.Action.RELOCATE else ScoutRequestPacket.Action.RETURN
+        ClassSelectorNetwork.CHANNEL.sendToServer(ScoutRequestPacket(active.episode, action))
+    }
+
     fun disconnected() {
+        entering = null
+        watch = null
+        DeathSpectatorHud.stop()
         requestState = ScoutRequestState()
         closed.clear()
     }
 
     override fun state(screen: DeathScreen): ScoutDeathAction.State {
         val mc = Minecraft.getInstance()
-        if (mc.screen !== screen || mc.player?.isDeadOrDying != true || mc.level?.levelData?.isHardcore != false) {
+        if (mc.screen !== screen || mc.player == null || mc.level?.levelData?.isHardcore != false) {
             return ScoutDeathAction.State.hidden()
         }
         val status = requestState.status ?: return ScoutDeathAction.State.hidden()
@@ -96,7 +176,7 @@ object ScoutDeathClient : ScoutDeathAction {
     }
 
     override fun close(screen: DeathScreen) {
-        if (Minecraft.getInstance().player?.isDeadOrDying != true) retireEpisode()
+        if (entering == null && watch == null && Minecraft.getInstance().player?.isDeadOrDying != true) retireEpisode()
     }
 
     private fun retireEpisode() {

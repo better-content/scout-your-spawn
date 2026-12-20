@@ -22,6 +22,7 @@ import net.minecraft.network.FriendlyByteBuf
 import net.minecraft.network.protocol.PacketFlow
 import net.minecraft.network.protocol.game.ClientboundCustomPayloadPacket
 import net.minecraft.network.protocol.game.ServerboundCustomPayloadPacket
+import net.minecraft.network.protocol.game.ServerboundClientCommandPacket
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
@@ -39,13 +40,14 @@ object DeathScoutGameTests {
     @GameTestGenerator
     fun pairedTests(): List<TestFunction> {
         if (!ModList.get().isLoaded("better_deaths_door")) return emptyList()
-        return listOf("direct", "retry").map { scenario ->
+        return listOf("immediate", "direct", "fail-closed", "watch-return", "watch-relocate").map { scenario ->
             TestFunction("scout-$scenario", "deathscout.$scenario", "better_spawns:betterspawnsgametests.empty",
-                160, 0L, true) { request(it, scenario == "retry") }
+                160, 0L, true) { request(it, scenario == "fail-closed", scenario == "immediate", scenario) }
         }
     }
 
-    private fun request(helper: GameTestHelper, transientFailure: Boolean) {
+    private fun request(helper: GameTestHelper, transientFailure: Boolean, immediate: Boolean, scenario: String) {
+        val watch = scenario.startsWith("watch-")
         val level = helper.level
         val players = level.server.playerList
         val id = UUID.randomUUID()
@@ -77,9 +79,10 @@ object DeathScoutGameTests {
             helper.assertTrue(player.isDeadOrDying && player.persistentData.hasUUID(RecoveryCustody.EPISODE),
                 "Final death must arm Scout")
         }
-        step(110) {
+        val clickTick = if (immediate) 66L else 110L
+        step(clickTick) {
             // Supply a retained item after the native drop path, not a second copy of a drop.
-            player.inventory.setItem(0, ItemStack(Items.DIAMOND, 17))
+            if (!watch) player.inventory.setItem(0, ItemStack(Items.DIAMOND, 17))
             val tag = player.persistentData
             val episode = tag.getUUID(RecoveryCustody.EPISODE)
             val expected = FriendlyByteBuf(Unpooled.buffer())
@@ -95,7 +98,8 @@ object DeathScoutGameTests {
             // Temporarily make the origin unresolvable. Restore it after the first attempt,
             // with no second client request and no change to the player's saved spawn.
             if (transientFailure) tag.getCompound(RecoveryCustody.SCOUT_ORIGIN).putString("dimension", "missing:dimension")
-            val request = ClassSelectorNetwork.CHANNEL.toVanillaPacket(ScoutRequestPacket(episode), NetworkDirection.PLAY_TO_SERVER)
+            val first = if (watch) ScoutRequestPacket.Action.WATCH else ScoutRequestPacket.Action.RELOCATE
+            val request = ClassSelectorNetwork.CHANNEL.toVanillaPacket(ScoutRequestPacket(episode, first), NetworkDirection.PLAY_TO_SERVER)
             player.connection.handleCustomPayload(request as ServerboundCustomPayloadPacket)
         }
         if (transientFailure) step(115) {
@@ -103,10 +107,62 @@ object DeathScoutGameTests {
                 !player.persistentData.getBoolean(RecoveryCustody.REQUESTED), "No transfer or respawn before recovery")
             player.persistentData.getCompound(RecoveryCustody.SCOUT_ORIGIN).putString("dimension", point.dim)
         }
-        step(if (transientFailure) 135 else 115) {
+        if (watch) step(clickTick + 2) {
+            val next = checkNotNull(players.getPlayer(id))
+            helper.assertTrue(next !== player && next.isSpectator && RecoveryCustody.watching(next) &&
+                !PersonalRespawnService.isReselectingSpawn(next) && PersonalRespawnService.getRespawnPoint(next) == point &&
+                next.y > pos.y + 10 && RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
+                "Watch must enter at death without relocation or a cache")
+            // Source fixture has no Configurable Death. Supply the slot it would have restored on clone.
+            next.inventory.setItem(0, ItemStack(Items.DIAMOND, 17))
+            val episode = next.persistentData.getUUID(RecoveryCustody.EPISODE)
+            val choice = if (scenario == "watch-return") ScoutRequestPacket.Action.RETURN else ScoutRequestPacket.Action.RELOCATE
+            fun send(packet: ScoutRequestPacket) {
+                val wirePacket = ClassSelectorNetwork.CHANNEL.toVanillaPacket(packet, NetworkDirection.PLAY_TO_SERVER)
+                next.connection.handleCustomPayload(wirePacket as ServerboundCustomPayloadPacket)
+            }
+            send(ScoutRequestPacket(UUID.randomUUID(), ScoutRequestPacket.Action.RELOCATE))
+            helper.assertTrue(next.inventory.getItem(0).count == 17 && RecoveryCustody.watching(next), "Stale action changed watch")
+            send(ScoutRequestPacket(episode, choice))
+            send(ScoutRequestPacket(episode, choice))
+        }
+        if (transientFailure) step(135) {
+            val tag = player.persistentData
+            helper.assertTrue(players.getPlayer(id) === player && player.isDeadOrDying &&
+                tag.getBoolean(RecoveryCustody.FAILED) && !tag.getBoolean(RecoveryCustody.REQUESTED) &&
+                !tag.getBoolean(RecoveryCustody.READY) && !PersonalRespawnService.isReselectingSpawn(player),
+                "Restoring the origin must not automatically retry relocation")
+            val stack = player.inventory.getItem(0)
+            helper.assertTrue(stack.`is`(Items.DIAMOND) && stack.count == 17 &&
+                PersonalRespawnService.getRespawnPoint(player) == point &&
+                RecoveryRecordData.get(level.server).records.values.none { it.owner == id } &&
+                level.getBlockEntity(pos) !is RecoveryCache.CacheEntity,
+                "Failed relocation must leave gear and spawn untouched without a cache")
+            player.connection.handleClientCommand(ServerboundClientCommandPacket(
+                ServerboundClientCommandPacket.Action.PERFORM_RESPAWN))
+        }
+        step(if (transientFailure) 140 else clickTick + 5) {
             val next = checkNotNull(players.getPlayer(id))
             helper.assertTrue(next !== player && player.connection.player === next && next.isAlive,
-                "Scout must replace the dead player on the same connection")
+                "Respawn must replace the dead player on the same connection")
+            if (transientFailure) {
+                helper.assertTrue(!next.isSpectator && !PersonalRespawnService.isReselectingSpawn(next) &&
+                    next.blockPosition() == pos && PersonalRespawnService.getRespawnPoint(next) == point &&
+                    RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
+                    "Ordinary respawn must remain available at the old spawn after relocation fails")
+                cleanup()
+                helper.succeed()
+                return@step
+            }
+            if (watch) helper.assertTrue(!RecoveryCustody.watching(next), "Choice must retire death spectator")
+            if (scenario == "watch-return") {
+                helper.assertTrue(!next.isSpectator && next.inventory.getItem(0).count == 17 &&
+                    next.blockPosition() == pos && RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
+                    "Return must keep the slot and land at the saved spawn without creating a cache")
+                cleanup()
+                helper.succeed()
+                return@step
+            }
             helper.assertTrue(next.isSpectator && PersonalRespawnService.isReselectingSpawn(next),
                 "Scout must enter spawn reselection, not ordinary Survival")
             val record = RecoveryRecordData.get(level.server).records.values.single { it.owner == id }

@@ -32,6 +32,10 @@ import java.util.UUID
 
 @GameTestHolder(ClassSelectorMod.MOD_ID)
 object BetterSpawnsGameTests {
+    @JvmStatic
+    @GameTest(template = "empty", batch = "spawn-admin")
+    fun operatorCommands(helper: GameTestHelper) = verifySpawnCommands(helper)
+
     private fun testPlayer(helper: GameTestHelper): ServerPlayer = ServerPlayer(
         helper.level.server,
         helper.level,
@@ -60,10 +64,9 @@ object BetterSpawnsGameTests {
         if (record != null) {
             helper.assertTrue(record.dimension == helper.level.dimension().location().toString(),
                 "Recovery cache must be in the old spawn dimension")
-            helper.assertTrue(record.pages.first() != previous &&
-                kotlin.math.abs(record.pages.first().x - previous.x) <= 4 &&
-                kotlin.math.abs(record.pages.first().z - previous.z) <= 4,
-                "Cache must be near, not inside, the old spawn")
+            val cache = helper.level.getBlockEntity(previous) as? RecoveryCache.CacheEntity
+            helper.assertTrue(record.pages.isNotEmpty() && record.pages.all { it == previous } &&
+                cache?.recoveryId == record.id, "All recovery pages must share the cache at the old spawn")
             val stored = record.inventories.flatten()
             helper.assertTrue(stored.any { it.`is`(Items.DIAMOND) && it.count == 17 } &&
                 stored.any { it.`is`(Items.IRON_CHESTPLATE) } && stored.any { it.`is`(Items.SHIELD) },
@@ -76,6 +79,64 @@ object BetterSpawnsGameTests {
             helper.assertTrue(RecoveryCustody.secureForScout(player)?.record === record,
                 "Retry must not transfer the same gear a second time")
         }
+        helper.succeed()
+    }
+
+    @JvmStatic
+    @GameTest(template = "empty")
+    fun deathScoutReadsRemovedPlayerCapabilities(helper: GameTestHelper) {
+        val player = testPlayer(helper)
+        val feet = BlockPos(3, 3, 3)
+        val pos = helper.absolutePos(feet)
+        helper.setBlock(feet.below(), Blocks.STONE)
+        PersonalRespawnService.setRespawnPoint(player, PersonalRespawnPoint(
+            helper.level.dimension().location().toString(), pos.x, pos.y, pos.z))
+        player.persistentData.putBoolean(OnboardingIntegration.ONBOARDING_COMPLETE_TAG, true)
+        fun hasCurios() = top.theillusivec4.curios.api.CuriosApi.getCuriosInventory(player).isPresent
+        helper.assertTrue(hasCurios(), "Curios must be attached before death")
+        player.inventory.setItem(0, ItemStack(Items.DIAMOND, 17))
+        player.health = 0f
+        RecoveryCustody.beginEpisode(player)
+        player.persistentData.putLong(RecoveryCustody.FINAL_TICK, helper.level.server.overworld().gameTime - 21)
+        player.remove(net.minecraft.world.entity.Entity.RemovalReason.KILLED)
+        helper.assertTrue(!hasCurios(), "Death removal must invalidate Curios before the click")
+        val record = RecoveryCustody.secureForScout(player)?.record
+        helper.assertTrue(!hasCurios(), "Scout must restore the removed player's invalid capability state")
+        helper.assertTrue(record?.pages == listOf(pos) && record.inventories.single()[0].count == 17 &&
+            player.inventory.getItem(0).isEmpty, "Scout must transfer retained gear once after removal")
+        helper.succeed()
+    }
+
+    @JvmStatic
+    @GameTest(template = "empty")
+    fun deathScoutReplacesObstructionAndSharesOneCache(helper: GameTestHelper) {
+        val feet = BlockPos(3, 3, 3)
+        val pos = helper.absolutePos(feet)
+        val level = helper.level
+        val point = PersonalRespawnPoint(level.dimension().location().toString(), pos.x, pos.y, pos.z)
+        helper.setBlock(feet.below(), Blocks.STONE)
+        val players = List(2) { testPlayer(helper) }
+        players.forEach {
+            PersonalRespawnService.setRespawnPoint(it, point)
+            it.persistentData.putBoolean(OnboardingIntegration.ONBOARDING_COMPLETE_TAG, true)
+        }
+        helper.setBlock(feet, Blocks.STONE)
+        helper.setBlock(feet.above(), Blocks.STONE)
+        helper.setBlock(feet.east().below(), Blocks.STONE)
+        players.forEachIndexed { index, player ->
+            player.inventory.setItem(0, ItemStack(Items.DIAMOND, index + 1))
+            player.health = 0f
+            RecoveryCustody.beginEpisode(player)
+            player.persistentData.putLong(RecoveryCustody.FINAL_TICK, level.server.overworld().gameTime - 21)
+            val record = RecoveryCustody.secureForScout(player)?.record
+            helper.assertTrue(record?.pages == listOf(pos), "Scout must use only the saved marker position")
+        }
+        helper.assertBlockPresent(Blocks.STONE, feet.above())
+        helper.assertBlockPresent(RespawnMarker.BLOCK.get(), feet.below())
+        val cache = level.getBlockEntity(pos) as RecoveryCache.CacheEntity
+        helper.assertTrue(cache.removeItem(0, 64).count == 1, "Second Scout must preserve the first inventory")
+        RecoveryRecordData.get(level.server).retireEmpty(level.server)
+        helper.assertTrue(cache.removeItem(0, 64).count == 2, "Second inventory must open at the same marker")
         helper.succeed()
     }
 

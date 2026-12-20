@@ -139,13 +139,16 @@ object PersonalRespawnService {
 
     fun isReselectingSpawn(player: ServerPlayer): Boolean = player.persistentData.getBoolean(RESELECT_SPAWN_TAG)
 
+    fun enterSpectator(player: ServerPlayer): Boolean = player.isSpectator || player.setGameMode(GameType.SPECTATOR)
+
     fun beginSpawnReselection(player: ServerPlayer, previousSpawn: PersonalRespawnPoint? = null): Boolean {
         // Death Scout uses the predeath personal spawn; admin reset keeps the original
         // shared-spawn entry. Resolve the destination before clearing the saved spawn.
         val destination = previousSpawn?.let { resolveLevel(player.server, it.dim) }
         if (previousSpawn != null && destination == null) return false
         // Forge can veto a game-mode change. Keep the existing spawn intact in that case.
-        if (!player.isSpectator && !player.setGameMode(GameType.SPECTATOR)) return false
+        if (!enterSpectator(player)) return false
+        player.setCamera(player)
         (getRespawnPoint(player) ?: previousSpawn)?.let { old ->
             player.persistentData.put(PREVIOUS_POINT, net.minecraft.nbt.CompoundTag().apply {
                 putString(RESPAWN_DIM_TAG, old.dim); putInt(RESPAWN_X_TAG, old.x)
@@ -179,13 +182,16 @@ object PersonalRespawnService {
         val point = getRespawnPoint(player) ?: return false
         if (!player.isSpectator) return true
 
-        player.setGameMode(GameType.SURVIVAL)
-        teleportPlayerToRespawnPoint(player.server, player, point)
+        // Never release a free-flying player at the camera position if landing is blocked.
+        player.setCamera(player)
+        if (!teleportPlayerToRespawnPoint(player.server, player, point)) return false
+        if (!player.setGameMode(GameType.SURVIVAL)) return false
         scheduleRespawnProtection(player.server, player.uuid)
         return true
     }
 
     fun handleRespawn(player: ServerPlayer) {
+        if (RecoveryCustody.watching(player) || isReselectingSpawn(player)) return
         if (!ClassSelectorScope.isActiveIn(player.server)) return
         if (!OnboardingIntegration.hasCompletedOnboarding(player)) return
 
@@ -295,15 +301,15 @@ object PersonalRespawnService {
         player.setRespawnPosition(null, null, 0f, false, false)
     }
 
-    private fun teleportPlayerToRespawnPoint(server: MinecraftServer, player: ServerPlayer, point: PersonalRespawnPoint) {
-        val level = resolveLevel(server, point.dim) ?: player.serverLevel()
+    private fun teleportPlayerToRespawnPoint(server: MinecraftServer, player: ServerPlayer, point: PersonalRespawnPoint): Boolean {
+        val level = resolveLevel(server, point.dim) ?: return false
         val feetPos = BlockPos(point.x, point.y, point.z)
         val landing = if (overlapsCache(level, feetPos)) {
             // A failed Scout or another owner of this marker can still respawn here.
             // Keep vanilla's landing if there isn't room to stand on the cache.
             if (!level.getBlockState(feetPos).`is`(RecoveryCache.BLOCK.get()) ||
                 !level.isInWorldBounds(feetPos.above(2)) || !level.getBlockState(feetPos.above()).isAir ||
-                !level.getBlockState(feetPos.above(2)).isAir) return
+                !level.getBlockState(feetPos.above(2)).isAir) return false
             feetPos.above()
         } else {
             prepareRespawnSite(level, feetPos)
@@ -314,13 +320,14 @@ object PersonalRespawnService {
             playRespawnSoundForPlayer(server, player, point)
             spawnRespawnParticlesForPlayer(server, player, point)
         }
+        return true
     }
 
     private fun scheduleRespawnProtection(server: MinecraftServer, playerId: java.util.UUID) {
         RESPAWN_PROTECTION_DELAYS_TICKS.forEach { delay ->
             RespawnTaskScheduler.schedule(server, delay) { scheduledServer ->
                 val player = scheduledServer.playerList.getPlayer(playerId) ?: return@schedule
-                applyRespawnProtection(player)
+                if (player.isAlive && !player.isSpectator && !RecoveryCustody.watching(player)) applyRespawnProtection(player)
             }
         }
     }

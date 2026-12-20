@@ -1,6 +1,9 @@
 package com.bettercontent.betterspawns.respawn
 
 import com.bettercontent.betterdeathsdoor.RevivalManager
+import com.bettercontent.betterdeathsdoor.DeathSpectator
+import com.bettercontent.betterspawns.network.ScoutRequestPacket.Action
+import net.minecraft.world.phys.Vec3
 import com.bettercontent.betterdeathsdoor.api.event.InjuryEvent
 import com.bettercontent.betterspawns.integration.DoorBridgeAvailability
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
@@ -17,14 +20,10 @@ import net.minecraftforge.eventbus.api.EventPriority
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.network.PacketDistributor
 import java.util.UUID
-import java.util.WeakHashMap
 
 /** Loaded only with Better Death's Door; it owns no native death/drop interception. */
 object DeathScoutIntegration {
     private val log = LogUtils.getLogger()
-    private data class Retry(val episode: UUID, val due: Long, val remaining: Int)
-    // Only the original dead player may retry. No persisted intent or transfer to a clone.
-    private val retries = WeakHashMap<ServerPlayer, Retry>()
 
     fun register() {
         // An installed older Door may lack the bridge; leave native deaths unchanged.
@@ -34,41 +33,41 @@ object DeathScoutIntegration {
     @SubscribeEvent
     fun finalDeath(event: InjuryEvent.FinalDeath) {
         val player = event.entity as? ServerPlayer ?: return
-        // Door publishes this before vanilla death drops: record ONLY the episode and location.
+        // Offer Scout before vanilla opens the death screen. The request runs on the
+        // server thread after the synchronous death/drop callbacks have returned.
+        if (!RecoveryCustody.eligible(player) || player.isSpectator ||
+            com.bettercontent.betterdeathsdoor.records.LifeRecords.inArena(player)) return
+        DeathSpectator.clear(player)
         RecoveryCustody.beginEpisode(player)
+        DeathSpectator.capture(player, event.source())
+        if (player.connection != null) sendEligibility(player)
     }
 
     @SubscribeEvent
     fun tick(event: TickEvent.ServerTickEvent) {
         if (event.phase != TickEvent.Phase.END) return
-        val advertise = event.server.tickCount % 20 == 0
-        if (!advertise && retries.isEmpty()) return
-        val now = event.server.overworld().gameTime
-        // A successful attempt replaces an entry in PlayerList during this loop.
-        for (player in event.server.playerList.players.toList()) {
-            val retry = retries[player]
-            if (retry == null) {
-                if (advertise && RevivalManager.isFinalized(player)) sendEligibility(player)
-            } else if (now >= retry.due) {
-                retries.remove(player)
-                if (player.connection.isAcceptingMessages && player.connection.player === player &&
-                    player.persistentData.hasUUID(RecoveryCustody.EPISODE) &&
-                    player.persistentData.getUUID(RecoveryCustody.EPISODE) == retry.episode) {
-                    attempt(player, retry.episode, retry.remaining)
-                }
+        if (event.server.tickCount % 20 != 0) return
+        for (player in event.server.playerList.players) {
+            if (RecoveryCustody.watching(player) && (!player.isSpectator || !player.isAlive)) {
+                // External game-mode changes must not resurrect a watch at the next login.
+                DeathSpectator.clear(player)
             }
+            sendEligibility(player)
         }
-    }
-
-    @SubscribeEvent
-    fun logout(event: PlayerEvent.PlayerLoggedOutEvent) {
-        val player = event.entity as? ServerPlayer ?: return
-        retries.remove(player)
     }
 
     @SubscribeEvent
     fun login(event: PlayerEvent.PlayerLoggedInEvent) {
         val player = event.entity as? ServerPlayer ?: return
+        if (RecoveryCustody.watching(player)) {
+            if (player.isAlive && player.persistentData.hasUUID(RecoveryCustody.EPISODE) &&
+                RecoveryCustody.previousSpawn(player) != null && RecoveryCustody.eligible(player) &&
+                PersonalRespawnService.enterSpectator(player)) {
+                sendWatch(player)
+                return
+            }
+            DeathSpectator.clear(player)
+        }
         if (player.persistentData.getBoolean(RecoveryCustody.REQUESTED)) {
             if (player.isDeadOrDying) player.persistentData.remove(RecoveryCustody.REQUESTED)
             else beginScout(player) // disconnect after native respawn, before the scout transition
@@ -81,6 +80,10 @@ object DeathScoutIntegration {
         if (!event.isWasDeath) return
         val old = event.original as? ServerPlayer ?: return
         val next = event.entity as? ServerPlayer ?: return
+        if (RecoveryCustody.watching(old) && !old.isSpectator) {
+            RecoveryCustody.copyWatchEpisode(old, next)
+            return
+        }
         if (old.persistentData.getBoolean(RecoveryCustody.REQUESTED)) {
             next.persistentData.putBoolean(RecoveryCustody.REQUESTED, true)
             val location = old.persistentData.getString(RecoveryCustody.LOCATION)
@@ -119,7 +122,7 @@ object DeathScoutIntegration {
 
     private fun sendEligibility(player: ServerPlayer) {
         if (!RevivalManager.isFinalized(player) || !RecoveryCustody.eligible(player) ||
-            !player.isDeadOrDying || !RecoveryCustody.nativeDeathSettled(player) ||
+            !player.persistentData.hasUUID(RecoveryCustody.EPISODE) ||
             RecoveryCustody.previousSpawn(player) == null) return
         val tag = player.persistentData
         if (tag.getBoolean(RecoveryCustody.REQUESTED) || tag.getBoolean(RecoveryCustody.FAILED)) return
@@ -132,18 +135,80 @@ object DeathScoutIntegration {
                 location = tag.getString(RecoveryCustody.LOCATION)))
     }
 
-    fun request(player: ServerPlayer, episode: UUID) {
-        if (retries[player]?.episode == episode) return
-        attempt(player, episode, 2)
+    private fun finishWatch(player: ServerPlayer, episode: UUID) {
+        DeathSpectator.clear(player)
+        player.persistentData.remove(RecoveryCustody.EPISODE)
+        player.persistentData.remove(RecoveryCustody.SCOUT_ORIGIN)
+        ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, ScoutStatusPacket(episode, false, false))
     }
 
-    private fun attempt(player: ServerPlayer, episode: UUID, retriesLeft: Int) {
+    private fun nativeRespawn(player: ServerPlayer, episode: UUID) {
+        try {
+            player.connection.handleClientCommand(ServerboundClientCommandPacket(
+                ServerboundClientCommandPacket.Action.PERFORM_RESPAWN))
+        } catch (failure: Exception) {
+            log.warn("Native respawn failed for episode $episode", failure)
+        }
+    }
+
+    private fun sendWatch(player: ServerPlayer, impulse: Vec3 = Vec3.ZERO, error: String = "") {
         val tag = player.persistentData
-        if (!RevivalManager.isFinalized(player) || !player.isDeadOrDying ||
-            !RecoveryCustody.eligible(player) || !RecoveryCustody.nativeDeathSettled(player) ||
+        ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, ScoutStatusPacket(
+            tag.getUUID(RecoveryCustody.EPISODE), !tag.getBoolean(RecoveryCustody.FAILED), false,
+            error, tag.getString(RecoveryCustody.LOCATION), true, impulse))
+    }
+
+    // Keep native death/clone callbacks authoritative. Only Shift+K invokes custody,
+    // and it reads the exact retained slots on the replacement, never an inventory copy.
+    private fun watch(old: ServerPlayer, episode: UUID) {
+        val connection = old.connection ?: return
+        val tag = old.persistentData
+        if (tag.getBoolean(RecoveryCustody.READY) || tag.getBoolean(RecoveryCustody.FAILED) ||
+            tag.getBoolean(RecoveryCustody.REQUESTED) || RecoveryCustody.watching(old)) return
+        tag.putBoolean(RecoveryCustody.WATCH, true)
+        try {
+            nativeRespawn(old, episode)
+        } finally {
+            tag.remove(RecoveryCustody.WATCH)
+        }
+        val next = connection.player
+        if (next === old) {
+            reject(old, episode, "Spectating unavailable. Use Respawn.")
+            return
+        }
+        val impulse = if (RecoveryCustody.watching(next) && PersonalRespawnService.enterSpectator(next))
+            DeathSpectator.enter(old, next) else null
+        if (impulse == null) {
+            finishWatch(next, episode)
+            if (next.isSpectator) PersonalRespawnService.releasePlayerFromSpectator(next)
+            else PersonalRespawnService.handleRespawn(next)
+            return
+        }
+        sendWatch(next, impulse)
+    }
+
+    fun request(player: ServerPlayer, episode: UUID, action: Action = Action.RELOCATE) {
+        if (!DoorBridgeAvailability.available()) return
+        val tag = player.persistentData
+        val watching = RecoveryCustody.watching(player) && player.isSpectator && player.isAlive
+        if ((!watching && (!RevivalManager.isFinalized(player) || !player.isDeadOrDying)) ||
+            !RecoveryCustody.eligible(player) ||
             RecoveryCustody.previousSpawn(player) == null ||
             !tag.hasUUID(RecoveryCustody.EPISODE) || tag.getUUID(RecoveryCustody.EPISODE) != episode) {
             reject(player, episode, "Scout request expired; normal Respawn remains available.", false)
+            return
+        }
+        if (action == Action.WATCH) {
+            if (watching) sendWatch(player) else watch(player, episode)
+            return
+        }
+        if (action == Action.RETURN) {
+            if (!watching) return
+            if (!PersonalRespawnService.releasePlayerFromSpectator(player)) {
+                sendWatch(player, error = "Could not return safely. Retry or contact an operator.")
+                return
+            }
+            finishWatch(player, episode)
             return
         }
         if (tag.getBoolean(RecoveryCustody.REQUESTED)) return // one request per episode
@@ -151,14 +216,6 @@ object DeathScoutIntegration {
             reject(player, episode, "Scout custody failed; normal Respawn remains available. See recovery location in chat.", false)
             return
         }
-        // A client can retry placement, but at most once every 20 server ticks per episode.
-        val now = player.server.overworld().gameTime
-        val last = tag.getLong(RecoveryCustody.LAST_ATTEMPT)
-        if (tag.contains(RecoveryCustody.LAST_ATTEMPT) && now >= last && now - last < 20) {
-            reject(player, episode, "Please wait before retrying Scout; normal Respawn remains available.")
-            return
-        }
-        tag.putLong(RecoveryCustody.LAST_ATTEMPT, now)
         val custody = runCatching { RecoveryCustody.secureForScout(player) }
             .onFailure { log.warn("Scout recovery check failed for episode $episode", it) }
         if (custody.getOrNull() == null) {
@@ -167,33 +224,28 @@ object DeathScoutIntegration {
                 if (location.isNotEmpty()) player.sendSystemMessage(Component.literal(
                     "Scout stopped safely. Any items already moved are in the public cache: $location"))
                 reject(player, episode, "Scout custody failed closed; normal Respawn remains available.", false)
-            } else if (retriesLeft > 0 && !tag.getBoolean(RecoveryCustody.READY) &&
-                !tag.hasUUID(RecoveryCustody.RECOVERY)) {
-                // Retry only before any debit. REQUESTED is reserved for a verified transfer,
-                // so a disconnect or an ordinary respawn cannot inherit queued work.
-                retries[player] = Retry(episode, now + 20, retriesLeft - 1)
-                ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
-                    ScoutStatusPacket(episode, true, true))
             } else {
-                reject(player, episode, if (custody.isFailure) "Scout recovery check failed. See server log."
-                    else "Scout couldn't secure a recovery cache. Retry or use Respawn.")
+                tag.putBoolean(RecoveryCustody.FAILED, true)
+                reject(player, episode, "Scout couldn't secure the old spawn cache. Use Respawn.", false)
             }
             return
         }
+        if (watching) {
+            beginScout(player)
+            if (!PersonalRespawnService.isReselectingSpawn(player)) {
+                sendWatch(player, error = "Relocation unavailable. Check chat for your cache location.")
+                return
+            }
+            finishWatch(player, episode)
+            return
+        }
         val connection = player.connection ?: run {
-            reject(player, episode, "Connection unavailable; recovery remains at the death site.")
+            reject(player, episode, "Connection unavailable; recovery remains at the old spawn.")
             return
         }
         tag.putBoolean(RecoveryCustody.REQUESTED, true)
         ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, ScoutStatusPacket(episode, true, true))
-        try {
-            // This is the native client-command path. It assigns the returned replacement to
-            // ServerGamePacketListenerImpl.player and fires Clone/Respawn through PlayerList.
-            connection.handleClientCommand(ServerboundClientCommandPacket(
-                ServerboundClientCommandPacket.Action.PERFORM_RESPAWN))
-        } catch (failure: Exception) {
-            log.warn("Native respawn failed during Scout for episode $episode", failure)
-        }
+        nativeRespawn(player, episode)
         // Native respawn is synchronous but can also return without replacing the player.
         // Don't leave both buttons locked. READY keeps a retry from taking the gear twice.
         if (connection.player === player) {
@@ -203,6 +255,10 @@ object DeathScoutIntegration {
     }
 
     private fun reject(player: ServerPlayer, episode: UUID, message: String, available: Boolean = true) {
+        if (RecoveryCustody.watching(player) && player.isSpectator && player.isAlive) {
+            sendWatch(player, error = message)
+            return
+        }
         ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
             ScoutStatusPacket(episode, available, false, message,
                 location = player.persistentData.getString(RecoveryCustody.LOCATION)))

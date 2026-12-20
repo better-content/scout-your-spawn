@@ -85,9 +85,22 @@ class RecoveryRecordData : SavedData() {
 
     fun keep(record: Record) { records[record.id] = record; setDirty() }
     fun touch() { setDirty() }
-    fun forgetFailedCommit(id: UUID) { if (records.remove(id) != null) setDirty() }
     fun items(id: UUID?, page: Int): NonNullList<ItemStack>? =
         id?.let { records[it]?.inventories?.getOrNull(page) }
+
+    // Overflow pages and other players' recoveries can share a single marker shell.
+    private fun advance(cache: RecoveryCache.CacheEntity, dimension: String): Boolean {
+        if (!cache.isEmpty) return true
+        for (record in records.values) {
+            if (record.dimension != dimension) continue
+            val next = record.pages.indices.firstOrNull {
+                record.pages[it] == cache.blockPos && record.inventories[it].any { stack -> !stack.isEmpty }
+            } ?: continue
+            cache.identify(record.id, next)
+            return true
+        }
+        return false
+    }
 
     /** No chunk loading. Unexpected missing blocks retain authoritative inventory until repaired. */
     fun retireEmpty(server: MinecraftServer) {
@@ -100,7 +113,8 @@ class RecoveryRecordData : SavedData() {
                 if (!record.pages.all(level::hasChunkAt)) continue
                 record.pages.forEachIndexed { index, pos ->
                     val cache = level.getBlockEntity(pos) as? RecoveryCache.CacheEntity
-                    if (cache?.recoveryId == record.id && cache.page == index) level.removeBlock(pos, false)
+                    if (cache?.recoveryId == record.id && cache.page == index && !advance(cache, record.dimension))
+                        level.removeBlock(pos, false)
                 }
                 records.remove(record.id)
                 emptied += record.id
@@ -109,7 +123,10 @@ class RecoveryRecordData : SavedData() {
                 record.pages.forEachIndexed { index, pos ->
                     if (!level.hasChunkAt(pos) || !level.hasChunkAt(pos.below())) return@forEachIndexed
                     val cache = level.getBlockEntity(pos) as? RecoveryCache.CacheEntity
-                    if (cache?.recoveryId == record.id && cache.page == index) return@forEachIndexed
+                    if (cache != null) {
+                        if (cache.recoveryId == record.id && cache.page == index) advance(cache, record.dimension)
+                        return@forEachIndexed
+                    }
                     if (!level.getBlockState(pos).isAir || !level.getBlockState(pos.below())
                             .isFaceSturdy(level, pos.below(), Direction.UP)) return@forEachIndexed
                     if (level.setBlockAndUpdate(pos, RecoveryCache.BLOCK.get().defaultBlockState()))
@@ -122,7 +139,7 @@ class RecoveryRecordData : SavedData() {
     companion object {
         fun get(server: MinecraftServer): RecoveryRecordData = server.overworld().dataStorage.computeIfAbsent(
             { tag -> load(tag) }, { RecoveryRecordData() }, "better_spawns_recoveries")
-        private fun load(tag: CompoundTag): RecoveryRecordData = RecoveryRecordData().apply {
+        internal fun load(tag: CompoundTag): RecoveryRecordData = RecoveryRecordData().apply {
             val entries = tag.getList("Records", Tag.TAG_COMPOUND.toInt())
             for (i in 0 until entries.size) {
                 val entry = entries.getCompound(i)

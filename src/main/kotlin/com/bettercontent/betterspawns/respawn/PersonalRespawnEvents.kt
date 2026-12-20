@@ -83,8 +83,7 @@ object PersonalRespawnEvents {
     @SubscribeEvent
     fun onRegisterCommands(event: RegisterCommandsEvent) {
         event.dispatcher.register(
-            Commands.literal("better_spawns")
-                .requires { it.hasPermission(2) }
+            SpawnAdminCommands.root()
                 .then(
                     Commands.literal("open")
                         .then(
