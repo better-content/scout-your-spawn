@@ -14,6 +14,9 @@ import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DeathScreen
 import net.minecraft.network.chat.Component
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent
+import net.minecraftforge.client.event.InputEvent
+import net.minecraftforge.client.event.ScreenEvent
+import org.lwjgl.glfw.GLFW
 import net.minecraftforge.common.MinecraftForge
 import net.minecraftforge.eventbus.api.EventPriority
 import java.util.UUID
@@ -42,6 +45,12 @@ internal class ScoutRequestState(private val nanoTime: () -> Long = System::nano
         status = packet
     }
 
+    fun canWatch(): Boolean = status?.let {
+        it.available && !it.pending && it.error.isEmpty() && it.location.isEmpty()
+    } == true
+
+    fun watchTimedOut(): Boolean = status?.pending == true && nanoTime() - requestedAt >= 5_000_000_000L
+
     fun begin(): UUID? {
         val current = status ?: return null
         if (!current.available || current.pending) return null
@@ -60,6 +69,10 @@ object ScoutDeathClient : ScoutDeathAction {
     private var watch: ScoutStatusPacket? = null
     private var releaseKey = false
     private var awaitingChoice = false
+    private var heldDeath: DeathScreen? = null
+    private var offerGrace = 0
+    private var restoring = false
+    private var shiftAtPress: Boolean? = null
 
     fun register() {
         if (registered) return
@@ -67,16 +80,55 @@ object ScoutDeathClient : ScoutDeathAction {
         // The death screen can be temporarily replaced (e.g. the quit confirmation).
         // Retire the episode on actual player replacement, not on a screen change.
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.Clone::class.java) {
-            if (entering == null && watch == null) retireEpisode()
+            if (entering == null && watch == null) {
+                heldDeath = null
+                retireEpisode()
+            }
         }
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.LoggingOut::class.java) {
             disconnected()
+        }
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.HIGHEST, false, ScreenEvent.Opening::class.java, ::opening)
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, InputEvent.Key::class.java) { event ->
+            if (watch != null && event.action == GLFW.GLFW_PRESS &&
+                ClientModEvents.openClassMenuKey.matches(event.key, event.scanCode)) {
+                shiftAtPress = event.modifiers and GLFW.GLFW_MOD_SHIFT != 0
+            }
         }
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, TickEvent.ClientTickEvent::class.java, ::tick)
         registered = true
     }
 
-    fun receive(packet: ScoutStatusPacket) {
+    // Cancel before init/render, not after a round trip with the modal already visible.
+    private fun opening(event: ScreenEvent.Opening) {
+        val screen = event.newScreen as? DeathScreen ?: return
+        val mc = Minecraft.getInstance()
+        if (restoring || mc.level?.levelData?.isHardcore != false || mc.player == null) return
+        if (watch != null) {
+            event.isCanceled = true
+            return
+        }
+        if (entering == null && (ClientModEvents.openClassMenuKey.isUnbound ||
+            (mc.gameMode?.playerMode != GameType.SURVIVAL && !requestState.canWatch()) ||
+            (requestState.status != null && !requestState.canWatch()))) return
+        if (heldDeath == null) {
+            heldDeath = screen
+            // Vanilla death and the custom offer can be processed on adjacent client ticks.
+            offerGrace = 3
+            if (entering != null) DeathSpectatorHud.prepare(screen)
+        }
+        event.isCanceled = true
+    }
+
+    private fun restoreDeath(mc: Minecraft) {
+        val screen = heldDeath
+        heldDeath = null
+        if (mc.screen is DeathScreen || mc.player?.isDeadOrDying != true) return
+        restoring = true
+        try { mc.setScreen(screen ?: DeathScreen(null, false)) } finally { restoring = false }
+    }
+
+    fun receive(packet: ScoutStatusPacket, requested: Boolean) {
         val mc = Minecraft.getInstance()
         // FinalDeath can send the offer before vanilla sends the death screen and health.
         if (mc.player == null || mc.level == null ||
@@ -87,44 +139,73 @@ object ScoutDeathClient : ScoutDeathAction {
                 DeathSpectatorHud.start(ClientModEvents.openClassMenuKey.translatedKeyMessage.string, packet.impulse)
             }
             watch = packet
+            heldDeath = null
             entering = null
             awaitingChoice = false
             releaseKey = true
             return
         }
-        if (watch?.episode == packet.episode || (entering == packet.episode && !packet.available && packet.error.isEmpty())) {
-            entering = null
+        if (watch?.episode == packet.episode) {
             watch = null
             DeathSpectatorHud.stop()
             retireEpisode()
             return
         }
-        if (entering == packet.episode && packet.error.isNotEmpty()) {
+        requestState.receive(packet)
+        if (requested && requestState.status?.episode == packet.episode && requestState.canWatch()) {
+            beginWatch(mc, alreadySent = true)
+        }
+        if (entering == packet.episode && (!packet.available || packet.error.isNotEmpty())) {
             entering = null
             DeathSpectatorHud.stop()
+            if (!packet.available && packet.error.isEmpty()) retireEpisode()
+            restoreDeath(mc)
         }
-        requestState.receive(packet)
+    }
+
+    private fun beginWatch(mc: Minecraft, alreadySent: Boolean) {
+        val id = requestState.begin() ?: return
+        entering = id
+        (heldDeath ?: mc.screen as? DeathScreen)?.let(DeathSpectatorHud::prepare)
+        if (!alreadySent) ClassSelectorNetwork.CHANNEL.sendToServer(ScoutRequestPacket(id, ScoutRequestPacket.Action.WATCH))
     }
 
     private fun tick(event: TickEvent.ClientTickEvent) {
         if (event.phase != TickEvent.Phase.END) return
         val mc = Minecraft.getInstance()
-        val player = mc.player ?: return
+        val player = mc.player
         val active = watch
+        // Overlap the round trip with rendering only during ordinary, bound survival play.
+        // Keep the original main-thread request for startup, menus, reconnect and late offers.
+        val ready = player != null && player.isAlive && active == null && entering == null &&
+            requestState.status == null && heldDeath == null && mc.screen == null &&
+            mc.gameMode?.playerMode == GameType.SURVIVAL && mc.level?.levelData?.isHardcore == false &&
+            !ClientModEvents.openClassMenuKey.isUnbound
+        ScoutStatusPacket.watchReply.publish(if (ready) mc.connection?.connection else null)
+        if (player == null) return
         if (active == null) {
-            val screen = mc.screen as? DeathScreen ?: return
-            val offer = requestState.status ?: return
-            if (entering != null || !player.isDeadOrDying || offer.error.isNotEmpty() || offer.location.isNotEmpty() ||
-                ClientModEvents.openClassMenuKey.isUnbound) return
-            val id = requestState.begin() ?: return
-            entering = id
-            DeathSpectatorHud.prepare(screen)
-            ClassSelectorNetwork.CHANNEL.sendToServer(ScoutRequestPacket(id, ScoutRequestPacket.Action.WATCH))
+            if (entering != null) {
+                if (requestState.watchTimedOut() || requestState.status?.pending != true) {
+                    entering = null
+                    DeathSpectatorHud.stop()
+                    requestState = ScoutRequestState()
+                    restoreDeath(mc)
+                }
+                return
+            }
+            if (!requestState.canWatch() || ClientModEvents.openClassMenuKey.isUnbound) {
+                if (heldDeath != null && (requestState.status != null || --offerGrace <= 0)) restoreDeath(mc)
+                return
+            }
+            if (!player.isDeadOrDying && heldDeath == null) return
+            beginWatch(mc, alreadySent = false)
             return
         }
         val key = ClientModEvents.openClassMenuKey
         var clicked = false
         while (key.consumeClick()) clicked = true
+        val relocate = shiftAtPress ?: Screen.hasShiftDown()
+        shiftAtPress = null
         // The watch ack, replacement player, game mode and health can settle on different
         // ticks. Don't retire a live server episode or close a real death screen early.
         if (!player.isAlive || !player.isSpectator || mc.gameMode?.playerMode != GameType.SPECTATOR) {
@@ -140,14 +221,16 @@ object ScoutDeathClient : ScoutDeathAction {
             return
         }
         if (!clicked) return
-        val relocate = Screen.hasShiftDown()
         if (relocate && !active.available) return
         awaitingChoice = true
-        val action = if (relocate) ScoutRequestPacket.Action.RELOCATE else ScoutRequestPacket.Action.RETURN
+        val action = if (relocate) ScoutRequestPacket.Action.SET_HERE else ScoutRequestPacket.Action.RETURN
         ClassSelectorNetwork.CHANNEL.sendToServer(ScoutRequestPacket(active.episode, action))
     }
 
     fun disconnected() {
+        ScoutStatusPacket.watchReply.publish(null)
+        heldDeath = null
+        shiftAtPress = null
         entering = null
         watch = null
         DeathSpectatorHud.stop()

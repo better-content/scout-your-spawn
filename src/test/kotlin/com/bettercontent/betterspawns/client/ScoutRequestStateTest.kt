@@ -1,6 +1,9 @@
 package com.bettercontent.betterspawns.client
 
 import com.bettercontent.betterspawns.network.ScoutStatusPacket
+import com.bettercontent.betterspawns.network.WatchReplyGate
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -8,6 +11,45 @@ import kotlin.test.assertNull
 
 class ScoutRequestStateTest {
     private val offer = ScoutStatusPacket(UUID.randomUUID(), available = true, pending = false)
+
+    @Test
+    fun `immediate reply is connection bound and cannot repeat before the client handles the offer`() {
+        val gate = WatchReplyGate<Any>()
+        val connection = Any()
+        assertFalse(gate.claim(connection, offer))
+        gate.publish(connection)
+        assertFalse(gate.claim(Any(), offer))
+        for (other in listOf(offer.copy(available = false), offer.copy(pending = true), offer.copy(watching = true),
+            offer.copy(error = "Retry"), offer.copy(location = "Cache"))) assertFalse(gate.claim(connection, other))
+        assertTrue(gate.claim(connection, offer))
+        gate.publish(connection)
+        assertFalse(gate.claim(connection, offer))
+        gate.publish(null)
+        gate.publish(connection)
+        assertTrue(gate.claim(connection, offer.copy(episode = UUID.randomUUID())))
+        gate.publish(null)
+        gate.publish(connection)
+        gate.publish(null)
+        assertFalse(gate.claim(connection, offer))
+    }
+
+    @Test
+    fun `only a fresh offer starts watch and a missing response has a bounded wait`() {
+        var now = 0L
+        val state = ScoutRequestState { now }
+        kotlin.test.assertFalse(state.canWatch())
+        state.receive(offer)
+        kotlin.test.assertTrue(state.canWatch())
+        assertEquals(offer.episode, state.begin())
+        kotlin.test.assertFalse(state.canWatch())
+        now = 4_999_999_999L
+        kotlin.test.assertFalse(state.watchTimedOut())
+        now++
+        kotlin.test.assertTrue(state.watchTimedOut())
+        state.receive(offer.copy(available = false, error = "Use Respawn"))
+        kotlin.test.assertFalse(state.canWatch())
+        kotlin.test.assertFalse(state.watchTimedOut())
+    }
 
     @Test
     fun `eligibility tick cannot undo a click or erase the reason for retry`() {

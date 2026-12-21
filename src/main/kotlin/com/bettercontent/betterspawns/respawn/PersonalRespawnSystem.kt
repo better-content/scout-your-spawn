@@ -116,6 +116,27 @@ object PersonalRespawnService {
         return PreparedRespawnPoint(resolved, sitePrepared = false, locationAdjusted = resolved != requestedPoint)
     }
 
+    /** Resolve the landing below the server's free camera before touching retained gear. */
+    internal fun watchLanding(player: ServerPlayer, previous: PersonalRespawnPoint): PreparedRespawnPoint? {
+        val level = player.serverLevel()
+        if (player.camera !== player || !level.worldBorder.isWithinBounds(player.blockPosition()) ||
+            !level.hasChunkAt(player.blockPosition()) || getRespawnPoint(player) != previous) return null
+        val here = PersonalRespawnPoint(dimensionId(level), player.blockX, player.blockY, player.blockZ)
+        val landing = validateOnboardingRespawnPoint(player, here) ?: return null
+        val point = landing.point
+        // The cache occupies the old feet block. Never replace it with a marker or clear it for headroom.
+        if (point.dim == previous.dim && point.x == previous.x && point.z == previous.z &&
+            abs(point.y - previous.y) <= 1) return null
+        val feet = BlockPos(point.x, point.y, point.z)
+        val floor = level.getBlockState(feet.below())
+        if (floor.hasBlockEntity() || (!floor.`is`(RespawnMarker.BLOCK.get()) && floor.getDestroySpeed(level, feet.below()) < 0f)) return null
+        for (pos in listOf(feet, feet.above())) {
+            val state = level.getBlockState(pos)
+            if (!state.canBeReplaced() || state.hasBlockEntity() || !state.fluidState.isEmpty) return null
+        }
+        return landing
+    }
+
     fun commitPreparedRespawnPoint(player: ServerPlayer, approved: PreparedRespawnPoint): PreparedRespawnPoint {
         val level = resolveLevel(player.server, approved.point.dim)
             ?: error("Approved respawn dimension disappeared before commit")

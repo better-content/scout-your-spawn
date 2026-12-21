@@ -12,7 +12,7 @@ import java.util.function.Function
 import java.util.function.Supplier
 
 object ClassSelectorNetwork {
-    private const val PROTOCOL = "7"
+    private const val PROTOCOL = "8"
     val CHANNEL: SimpleChannel = NetworkRegistry.newSimpleChannel(
         ResourceLocation.fromNamespaceAndPath(ClassSelectorMod.MOD_ID, "main"),
         { PROTOCOL },
@@ -44,7 +44,10 @@ object ClassSelectorNetwork {
         registerMessage(SyncOnboardingPlayersPacket::class.java, SyncOnboardingPlayersPacket::encode, SyncOnboardingPlayersPacket::decode, SyncOnboardingPlayersPacket::handle)
         registerMessage(SelectionNoticePacket::class.java, SelectionNoticePacket::encode, SelectionNoticePacket::decode, SelectionNoticePacket::handle)
         registerMessage(SyncScoutTargetsPacket::class.java, SyncScoutTargetsPacket::encode, SyncScoutTargetsPacket::decode, SyncScoutTargetsPacket::handle, NetworkDirection.PLAY_TO_CLIENT)
-        registerMessage(ScoutStatusPacket::class.java, ScoutStatusPacket::encode, ScoutStatusPacket::decode, ScoutStatusPacket::handle, NetworkDirection.PLAY_TO_CLIENT)
+        // Only the one-shot WATCH reply may run on the network thread, never client state updates.
+        CHANNEL.messageBuilder(ScoutStatusPacket::class.java, id++, NetworkDirection.PLAY_TO_CLIENT)
+            .encoder(ScoutStatusPacket::encode).decoder(ScoutStatusPacket::decode)
+            .consumerNetworkThread(BiConsumer(ScoutStatusPacket::handle)).add()
         registerMessage(ScoutRequestPacket::class.java, ScoutRequestPacket::encode, ScoutRequestPacket::decode, ScoutRequestPacket::handle, NetworkDirection.PLAY_TO_SERVER)
     }
 }

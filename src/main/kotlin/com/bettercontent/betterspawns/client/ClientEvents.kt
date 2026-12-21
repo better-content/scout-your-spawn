@@ -3,8 +3,7 @@ package com.bettercontent.betterspawns.client
 import com.bettercontent.betterspawns.ClassSelectorMod
 import com.bettercontent.betterspawns.embark.SelectionMode
 import com.bettercontent.betterspawns.integration.DoorBridgeAvailability
-import com.bettercontent.gameplaynotices.GameplayNotice
-import com.bettercontent.gameplaynotices.NoticeReminder
+import com.bettercontent.gameplaynotices.PersistentNotices
 import com.bettercontent.gameplaynotices.NoticeTheme
 import com.mojang.blaze3d.platform.InputConstants
 import net.minecraft.client.KeyMapping
@@ -37,7 +36,6 @@ object ClientModEvents {
 @Mod.EventBusSubscriber(modid = ClassSelectorMod.MOD_ID, value = [Dist.CLIENT])
 object ClientForgeEvents {
     private const val INSTRUCTION_BACKGROUND = 0xB80A0D12.toInt()
-    private val guidance = NoticeReminder()
 
     @JvmStatic
     @SubscribeEvent
@@ -52,7 +50,6 @@ object ClientForgeEvents {
             ScoutTargets.clear()
             OnboardingPlayerVisibility.clear(mc)
             ClassSelectionState.reset()
-            guidance.clear()
             return
         }
 
@@ -85,28 +82,33 @@ object ClientForgeEvents {
                 openSelectionScreen(mc)
             }
         }
+    }
 
-        val mode = ClassSelectionState.selectionMode
-        if (!ClassSelectionState.activeInCurrentWorld || !ClassSelectionState.selectionRequired ||
-            mode == SelectionMode.PROGRESSION) {
-            guidance.clear()
-            return
-        }
+    @JvmStatic
+    @SubscribeEvent
+    fun contributeGuidance(event: PersistentNotices) {
+        val state = ClassSelectionState
+        if (!state.activeInCurrentWorld || !state.selectionRequired) return
         val key = ClientModEvents.openClassMenuKey.translatedKeyMessage
-        val (title, hint) = when (mode) {
-            SelectionMode.NONE -> Component.translatable("message.better_spawns.guidance_spawn_title") to
-                Component.translatable("message.better_spawns.guidance_spawn_hint", key)
-            SelectionMode.CLASS -> Component.translatable("message.better_spawns.guidance_class_title") to
-                Component.translatable("message.better_spawns.guidance_class_hint", key, key)
-            SelectionMode.EMBARK_POINTS -> Component.translatable("message.better_spawns.guidance_embark_title") to
-                Component.translatable("message.better_spawns.guidance_embark_hint", key, key)
+        fun action(id: String, binding: Component) {
+            event.put(PersistentNotices.Side.LEFT, "better_spawns:$id", PersistentNotices.Row(
+                Component.translatable("hud.better_spawns.$id"), binding, NoticeTheme.SPAWN))
+        }
+        val begin = Component.translatable("hud.better_spawns.shift", key)
+        when (state.selectionMode) {
+            SelectionMode.NONE -> action("begin_here", begin)
+            SelectionMode.CLASS -> {
+                action("class_site", key)
+                if (state.lockedRespawn != null && state.lockedClassId != null) action("begin", begin)
+            }
+            SelectionMode.EMBARK_POINTS -> {
+                action("supplies_site", key)
+                if (state.lockedRespawn != null && state.embarkItems.any { (state.embarkPurchases[it.id] ?: 0) > 0 }) {
+                    action("begin", begin)
+                }
+            }
             SelectionMode.PROGRESSION -> return
         }
-        val noticeKey = "guidance:spawn:${mode.wireName}"
-        guidance.tick(noticeKey, GameplayNotice(noticeKey, NoticeTheme.SPAWN, title, hint),
-            { mc.player != null && ClassSelectionState.activeInCurrentWorld &&
-                ClassSelectionState.selectionRequired && ClassSelectionState.selectionMode == mode },
-            mc.screen == null && !mc.options.hideGui)
     }
 
     @JvmStatic

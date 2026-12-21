@@ -23,7 +23,7 @@ gradle.projectsEvaluated {
         run.args '--mixin.config', 'better_deaths_door.mixins.json'
         run.doLast {
             def log = new File(run.workingDir, 'logs/latest.log').text
-            for (scenario in ['direct', 'retry']) {
+            for (scenario in ['direct', 'retry', 'immediate', 'fail-closed', 'watch-return', 'watch-relocate', 'watch-set-here']) {
                 if (!log.contains("Running test batch 'scout-${scenario}:")) {
                     throw new GradleException("Paired Scout ${scenario} test did not run")
                 }

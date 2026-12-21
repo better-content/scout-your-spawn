@@ -117,6 +117,9 @@ object RecoveryCustody {
         // Pages begin empty: never put still-held player items in authoritative SavedData.
         val inventoryPages = List(places.size) { NonNullList.withSize(54, ItemStack.EMPTY) }
         val record = RecoveryRecordData.Record(id, player.uuid, level.dimension().location().toString(), places, inventoryPages)
+        // The marker permits ordinary obstructions, but never overwrite another inventory.
+        val existing = level.getBlockState(origin)
+        if (existing.hasBlockEntity() && !existing.`is`(RecoveryCache.BLOCK.get())) return null
         level.setBlockAndUpdate(origin, RecoveryCache.BLOCK.get().defaultBlockState())
         // Never debit items without a shell. A shared marker may already serve another record.
         val cache = level.getBlockEntity(origin) as? RecoveryCache.CacheEntity ?: return null

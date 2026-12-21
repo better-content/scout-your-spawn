@@ -41,14 +41,16 @@ object DeathScoutGameTests {
     @GameTestGenerator
     fun pairedTests(): List<TestFunction> {
         if (!ModList.get().isLoaded("better_deaths_door")) return emptyList()
-        return listOf("immediate", "direct", "fail-closed", "watch-return", "watch-relocate").map { scenario ->
+        return listOf("immediate", "direct", "fail-closed", "watch-return", "watch-relocate",
+            "watch-set-here", "retry").map { scenario ->
             TestFunction("scout-$scenario", "deathscout.$scenario", "better_spawns:betterspawnsgametests.empty",
                 160, 0L, true) { request(it, scenario == "fail-closed", scenario == "immediate", scenario) }
         }
     }
 
     private fun request(helper: GameTestHelper, transientFailure: Boolean, immediate: Boolean, scenario: String) {
-        val watch = scenario.startsWith("watch-")
+        val setHere = scenario == "watch-set-here" || scenario == "retry"
+        val watch = scenario.startsWith("watch-") || setHere
         val level = helper.level
         val players = level.server.playerList
         val id = UUID.randomUUID()
@@ -71,6 +73,13 @@ object DeathScoutGameTests {
         helper.setBlock(feet, Blocks.AIR)
         helper.setBlock(feet.above(), Blocks.AIR)
         val point = PersonalRespawnPoint(level.dimension().location().toString(), pos.x, pos.y, pos.z)
+        val destination = pos.east(2)
+        val chosen = point.copy(x = destination.x)
+        if (setHere) {
+            level.setBlockAndUpdate(destination.below(), Blocks.STONE.defaultBlockState())
+            level.setBlockAndUpdate(destination, Blocks.AIR.defaultBlockState())
+            level.setBlockAndUpdate(destination.above(), Blocks.AIR.defaultBlockState())
+        }
         PersonalRespawnService.setRespawnPoint(player, point)
         OnboardingIntegration.finalizeOnboarding(player, "spawn_only", OnboardingIntegration.buildSpawnId(point))
         player.setGameMode(GameType.SURVIVAL)
@@ -139,13 +148,27 @@ object DeathScoutGameTests {
             // Source fixture has no Configurable Death. Supply the slot it would have restored on clone.
             next.inventory.setItem(0, ItemStack(Items.DIAMOND, 17))
             val episode = next.persistentData.getUUID(RecoveryCustody.EPISODE)
-            val choice = if (scenario == "watch-return") ScoutRequestPacket.Action.RETURN else ScoutRequestPacket.Action.RELOCATE
+            val choice = when {
+                scenario == "watch-return" -> ScoutRequestPacket.Action.RETURN
+                setHere -> ScoutRequestPacket.Action.SET_HERE
+                else -> ScoutRequestPacket.Action.RELOCATE
+            }
             fun send(packet: ScoutRequestPacket) {
                 val wirePacket = ClassSelectorNetwork.CHANNEL.toVanillaPacket(packet, NetworkDirection.PLAY_TO_SERVER)
                 next.connection.handleCustomPayload(wirePacket as ServerboundCustomPayloadPacket)
             }
             send(ScoutRequestPacket(UUID.randomUUID(), ScoutRequestPacket.Action.RELOCATE))
             helper.assertTrue(next.inventory.getItem(0).count == 17 && RecoveryCustody.watching(next), "Stale action changed watch")
+            if (scenario == "retry") {
+                // The cache needs the old feet block. Reject that landing before any debit.
+                next.setPos(pos.x + .5, pos.y + .5, pos.z + .5)
+                send(ScoutRequestPacket(episode, choice))
+                helper.assertTrue(RecoveryCustody.watching(next) && next.inventory.getItem(0).count == 17 &&
+                    PersonalRespawnService.getRespawnPoint(next) == point && level.getBlockEntity(pos) == null &&
+                    RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
+                    "Rejected landing must preserve watch, old spawn and retained inventory for an explicit retry")
+            }
+            if (setHere) next.setPos(destination.x + .5, destination.y + 1.5, destination.z + .5)
             send(ScoutRequestPacket(episode, choice))
             send(ScoutRequestPacket(episode, choice))
         }
@@ -183,6 +206,21 @@ object DeathScoutGameTests {
                     next.inventory.getItem(0).count == 17 &&
                     next.blockPosition() == pos && RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
                     "Return must keep the slot and land at the saved spawn without creating a cache")
+                cleanup()
+                helper.succeed()
+                return@step
+            }
+            if (setHere) {
+                val record = RecoveryRecordData.get(level.server).records.values.single { it.owner == id }
+                val cache = level.getBlockEntity(pos) as? RecoveryCache.CacheEntity
+                helper.assertTrue(record.pages.single() == pos && cache?.recoveryId == record.id &&
+                    cache.getItem(0).count == 17 && next.inventory.items.none { it.`is`(Items.DIAMOND) },
+                    "Exactly one transfer to the old spawn must survive a duplicate request")
+                helper.assertTrue(next.gameMode.gameModeForPlayer == GameType.SURVIVAL && !next.abilities.flying &&
+                    !PersonalRespawnService.isReselectingSpawn(next) && next.blockPosition() == destination &&
+                    next.respawnPosition == destination && PersonalRespawnService.getRespawnPoint(next) == chosen &&
+                    OnboardingIntegration.getStartingSite(next) == OnboardingIntegration.buildSpawnId(chosen),
+                    "Shift+K must commit the watched site and land in survival without another selection")
                 cleanup()
                 helper.succeed()
                 return@step

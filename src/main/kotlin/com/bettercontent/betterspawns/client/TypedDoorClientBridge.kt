@@ -8,5 +8,5 @@ internal object TypedDoorClientBridge {
     fun compatible(): Boolean = ScoutDeathAction::class.java.isAssignableFrom(ScoutDeathClient::class.java)
     fun register() = ScoutDeathClient.register()
     fun disconnected() = ScoutDeathClient.disconnected()
-    fun receive(packet: ScoutStatusPacket) = ScoutDeathClient.receive(packet)
+    fun receive(packet: ScoutStatusPacket, requested: Boolean) = ScoutDeathClient.receive(packet, requested)
 }

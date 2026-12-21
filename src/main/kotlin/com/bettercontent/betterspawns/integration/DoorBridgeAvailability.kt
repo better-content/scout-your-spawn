@@ -40,7 +40,7 @@ object DoorBridgeAvailability {
         if (clientAvailable()) TypedDoorClientBridge.disconnected()
     }
 
-    fun receiveClient(packet: ScoutStatusPacket) {
-        if (clientAvailable()) TypedDoorClientBridge.receive(packet)
+    fun receiveClient(packet: ScoutStatusPacket, requested: Boolean) {
+        if (clientAvailable()) TypedDoorClientBridge.receive(packet, requested)
     }
 }
