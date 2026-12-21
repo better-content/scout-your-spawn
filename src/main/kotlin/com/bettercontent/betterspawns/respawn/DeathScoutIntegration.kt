@@ -13,6 +13,10 @@ import com.mojang.logging.LogUtils
 import net.minecraft.network.chat.Component
 import net.minecraft.network.protocol.game.ServerboundClientCommandPacket
 import net.minecraft.server.level.ServerPlayer
+import net.minecraft.world.damagesource.DamageTypes
+import net.minecraft.world.entity.player.Player
+import net.minecraft.world.level.GameType
+import net.minecraftforge.event.entity.living.LivingAttackEvent
 import net.minecraftforge.common.MinecraftForge
 import net.minecraftforge.event.TickEvent
 import net.minecraftforge.event.entity.player.PlayerEvent
@@ -20,6 +24,15 @@ import net.minecraftforge.eventbus.api.EventPriority
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.network.PacketDistributor
 import java.util.UUID
+
+/** Never grant flight based on a packet or saved marker alone. */
+internal fun restoreWatchFlight(player: Player) {
+    if (!player.isSpectator || !player.isAlive) return
+    val abilities = player.abilities
+    if (abilities.flying && abilities.mayfly && abilities.invulnerable) return
+    GameType.SPECTATOR.updatePlayerAbilities(abilities)
+    if (player is ServerPlayer) player.onUpdateAbilities()
+}
 
 /** Loaded only with Better Death's Door; it owns no native death/drop interception. */
 object DeathScoutIntegration {
@@ -46,14 +59,28 @@ object DeathScoutIntegration {
     @SubscribeEvent
     fun tick(event: TickEvent.ServerTickEvent) {
         if (event.phase != TickEvent.Phase.END) return
-        if (event.server.tickCount % 20 != 0) return
+        val refreshOffers = event.server.tickCount % 20 == 0
         for (player in event.server.playerList.players) {
-            if (RecoveryCustody.watching(player) && (!player.isSpectator || !player.isAlive)) {
-                // External game-mode changes must not resurrect a watch at the next login.
-                DeathSpectator.clear(player)
+            if (RecoveryCustody.watching(player)) {
+                val tag = player.persistentData
+                if (!tag.hasUUID(RecoveryCustody.EPISODE)) {
+                    DeathSpectator.clear(player)
+                } else if (!player.isSpectator || !player.isAlive) {
+                    // Respect external mode changes, but close the same episode on both sides.
+                    finishWatch(player, tag.getUUID(RecoveryCustody.EPISODE))
+                } else {
+                    ensureFreeCamera(player)
+                }
             }
-            sendEligibility(player)
+            if (refreshOffers) sendEligibility(player)
         }
+    }
+
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    fun protectWatcher(event: LivingAttackEvent) {
+        val player = event.entity as? ServerPlayer ?: return
+        if (player.isSpectator && RecoveryCustody.watching(player) && player.isAlive &&
+            !event.source.`is`(DamageTypes.GENERIC_KILL)) event.isCanceled = true
     }
 
     @SubscribeEvent
@@ -151,8 +178,16 @@ object DeathScoutIntegration {
         }
     }
 
+    private fun ensureFreeCamera(player: ServerPlayer) {
+        // A combat click crossing respawn can attach vanilla's spectator camera
+        // to the attacker. Death watch is free flight, not entity POV.
+        if (player.camera !== player) player.setCamera(player)
+        restoreWatchFlight(player)
+    }
+
     private fun sendWatch(player: ServerPlayer, impulse: Vec3 = Vec3.ZERO, error: String = "") {
         val tag = player.persistentData
+        ensureFreeCamera(player)
         ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, ScoutStatusPacket(
             tag.getUUID(RecoveryCustody.EPISODE), !tag.getBoolean(RecoveryCustody.FAILED), false,
             error, tag.getString(RecoveryCustody.LOCATION), true, impulse))
@@ -165,12 +200,14 @@ object DeathScoutIntegration {
         val tag = old.persistentData
         if (tag.getBoolean(RecoveryCustody.READY) || tag.getBoolean(RecoveryCustody.FAILED) ||
             tag.getBoolean(RecoveryCustody.REQUESTED) || RecoveryCustody.watching(old)) return
+        val start = System.nanoTime()
         tag.putBoolean(RecoveryCustody.WATCH, true)
         try {
             nativeRespawn(old, episode)
         } finally {
             tag.remove(RecoveryCustody.WATCH)
         }
+        val respawned = System.nanoTime()
         val next = connection.player
         if (next === old) {
             reject(old, episode, "Spectating unavailable. Use Respawn.")
@@ -185,6 +222,11 @@ object DeathScoutIntegration {
             return
         }
         sendWatch(next, impulse)
+        val end = System.nanoTime()
+        if (end - start >= 100_000_000L) {
+            log.warn("Slow death spectator transition: native respawn={}ms, spectator entry={}ms",
+                (respawned - start) / 1_000_000L, (end - respawned) / 1_000_000L)
+        }
     }
 
     fun request(player: ServerPlayer, episode: UUID, action: Action = Action.RELOCATE) {

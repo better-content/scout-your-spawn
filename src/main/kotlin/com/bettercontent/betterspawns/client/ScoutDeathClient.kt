@@ -8,6 +8,8 @@ import com.bettercontent.betterdeathsdoor.client.ScoutDeathAction
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
 import com.bettercontent.betterspawns.network.ScoutRequestPacket
 import com.bettercontent.betterspawns.network.ScoutStatusPacket
+import com.bettercontent.betterspawns.respawn.restoreWatchFlight
+import net.minecraft.world.level.GameType
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DeathScreen
 import net.minecraft.network.chat.Component
@@ -58,7 +60,6 @@ object ScoutDeathClient : ScoutDeathAction {
     private var watch: ScoutStatusPacket? = null
     private var releaseKey = false
     private var awaitingChoice = false
-    private var sawSpectator = false
 
     fun register() {
         if (registered) return
@@ -83,9 +84,7 @@ object ScoutDeathClient : ScoutDeathAction {
         if (packet.watching) {
             if (watch != null && watch?.episode != packet.episode) return
             if (watch == null) {
-                sawSpectator = false
                 DeathSpectatorHud.start(ClientModEvents.openClassMenuKey.translatedKeyMessage.string, packet.impulse)
-                if (mc.screen is DeathScreen && mc.player?.isAlive == true) mc.setScreen(null)
             }
             watch = packet
             entering = null
@@ -112,14 +111,6 @@ object ScoutDeathClient : ScoutDeathAction {
         val mc = Minecraft.getInstance()
         val player = mc.player ?: return
         val active = watch
-        if (active != null && player.isAlive && player.isSpectator) sawSpectator = true
-        if (active != null && sawSpectator && (player.isDeadOrDying || !player.isSpectator)) {
-            // An operator or another mod can end a watch without a choice packet.
-            watch = null
-            DeathSpectatorHud.stop()
-            retireEpisode()
-            return
-        }
         if (active == null) {
             val screen = mc.screen as? DeathScreen ?: return
             val offer = requestState.status ?: return
@@ -132,10 +123,19 @@ object ScoutDeathClient : ScoutDeathAction {
             return
         }
         val key = ClientModEvents.openClassMenuKey
-        DeathSpectatorHud.tick(active.available, if (awaitingChoice) "Waiting for server…" else active.error)
         var clicked = false
         while (key.consumeClick()) clicked = true
-        if (releaseKey || mc.screen != null || !player.isSpectator || awaitingChoice) {
+        // The watch ack, replacement player, game mode and health can settle on different
+        // ticks. Don't retire a live server episode or close a real death screen early.
+        if (!player.isAlive || !player.isSpectator || mc.gameMode?.playerMode != GameType.SPECTATOR) {
+            releaseKey = true
+            return
+        }
+        if (mc.screen is DeathScreen) mc.setScreen(null)
+        if (mc.cameraEntity !== player) mc.cameraEntity = player
+        restoreWatchFlight(player)
+        DeathSpectatorHud.tick(active.available, if (awaitingChoice) "Waiting for server…" else active.error)
+        if (releaseKey || mc.screen != null || awaitingChoice) {
             releaseKey = key.isDown
             return
         }

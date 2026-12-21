@@ -24,6 +24,7 @@ import net.minecraft.network.protocol.game.ClientboundCustomPayloadPacket
 import net.minecraft.network.protocol.game.ServerboundCustomPayloadPacket
 import net.minecraft.network.protocol.game.ServerboundClientCommandPacket
 import net.minecraft.server.level.ServerPlayer
+import net.minecraft.world.entity.decoration.ArmorStand
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.GameType
@@ -54,7 +55,9 @@ object DeathScoutGameTests {
         val player = ServerPlayer(level.server, level, GameProfile(id, "ScoutFixture"))
         val wire = Connection(PacketFlow.SERVERBOUND)
         val channel = EmbeddedChannel(wire)
+        var cameraTarget: ArmorStand? = null
         fun cleanup() {
+            cameraTarget?.discard()
             players.getPlayer(id)?.let { players.remove(it); it.discard() }
             channel.finishAndReleaseAll()
         }
@@ -107,12 +110,32 @@ object DeathScoutGameTests {
                 !player.persistentData.getBoolean(RecoveryCustody.REQUESTED), "No transfer or respawn before recovery")
             player.persistentData.getCompound(RecoveryCustody.SCOUT_ORIGIN).putString("dimension", point.dim)
         }
+        if (watch) step(clickTick + 1) {
+            val watcher = checkNotNull(players.getPlayer(id))
+            helper.assertTrue(watcher.isSpectator && watcher.abilities.flying && watcher.abilities.invulnerable,
+                "Watch must start with spectator abilities")
+            // Vanilla redirects a spectator's attack into a camera attachment. Simulate a
+            // follow-up combat click and a stale abilities write before the next server tick.
+            val target = ArmorStand(level, watcher.x, watcher.y, watcher.z)
+            cameraTarget = target
+            level.addFreshEntity(target)
+            watcher.attack(target)
+            helper.assertTrue(watcher.camera === target, "Fixture must exercise vanilla spectator camera attachment")
+            watcher.abilities.flying = false
+            watcher.abilities.mayfly = false
+            watcher.abilities.invulnerable = false
+            val health = watcher.health
+            helper.assertTrue(!watcher.hurt(watcher.damageSources().fellOutOfWorld(), 2f) && watcher.health == health,
+                "Even damage bypassing normal invulnerability must not hit the death spectator")
+        }
         if (watch) step(clickTick + 2) {
             val next = checkNotNull(players.getPlayer(id))
             helper.assertTrue(next !== player && next.isSpectator && RecoveryCustody.watching(next) &&
                 !PersonalRespawnService.isReselectingSpawn(next) && PersonalRespawnService.getRespawnPoint(next) == point &&
                 next.y > pos.y + 10 && RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
                 "Watch must enter at death without relocation or a cache")
+            helper.assertTrue(next.camera === next && next.abilities.flying && next.abilities.mayfly &&
+                next.abilities.invulnerable, "Watch must recover free flight and the player's own camera")
             // Source fixture has no Configurable Death. Supply the slot it would have restored on clone.
             next.inventory.setItem(0, ItemStack(Items.DIAMOND, 17))
             val episode = next.persistentData.getUUID(RecoveryCustody.EPISODE)
@@ -156,7 +179,8 @@ object DeathScoutGameTests {
             }
             if (watch) helper.assertTrue(!RecoveryCustody.watching(next), "Choice must retire death spectator")
             if (scenario == "watch-return") {
-                helper.assertTrue(!next.isSpectator && next.inventory.getItem(0).count == 17 &&
+                helper.assertTrue(!next.isSpectator && !next.abilities.flying && !next.abilities.invulnerable &&
+                    next.inventory.getItem(0).count == 17 &&
                     next.blockPosition() == pos && RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
                     "Return must keep the slot and land at the saved spawn without creating a cache")
                 cleanup()
