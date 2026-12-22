@@ -52,6 +52,37 @@ class ScoutRequestStateTest {
     }
 
     @Test
+    fun `only the matching watch holds frames between clone and the teleport reply`() {
+        val state = ScoutRequestState { 0L }
+        state.receive(offer)
+        val entering = state.begin()
+        assertFalse(state.awaitingWatchPosition(entering)) // still looking at the death site
+        state.watchCloned()
+        assertTrue(state.awaitingWatchPosition(entering))
+        assertFalse(state.awaitingWatchPosition(UUID.randomUUID()))
+        assertFalse(state.awaitingWatchPosition(null)) // watch acknowledged, or ordinary respawn
+        state.receive(offer.copy(error = "Use Respawn"))
+        assertFalse(state.awaitingWatchPosition(entering))
+        assertFalse(state.awaitingWatchPosition(state.begin())) // retry needs its own clone
+    }
+
+    @Test
+    fun `render hold is bounded from clone independently of the request timeout`() {
+        var now = 0L
+        val state = ScoutRequestState { now }
+        state.receive(offer)
+        val entering = state.begin()
+        now += 500_000_000L
+        state.watchCloned()
+        now += 249_999_999L
+        assertTrue(state.awaitingWatchPosition(entering))
+        now++
+        assertFalse(state.awaitingWatchPosition(entering))
+        assertFalse(state.watchTimedOut())
+        assertNull(state.begin())
+    }
+
+    @Test
     fun `eligibility tick cannot undo a click or erase the reason for retry`() {
         val state = ScoutRequestState()
         assertNull(state.begin())

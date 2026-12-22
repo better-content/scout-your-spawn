@@ -1,5 +1,6 @@
 {
   "variants": {
-    "": { "model": "minecraft:block/obsidian" }
+    "open=false": { "model": "better_spawns:block/recovery_cache" },
+    "open=true": { "model": "better_spawns:block/recovery_cache_open" }
   }
 }

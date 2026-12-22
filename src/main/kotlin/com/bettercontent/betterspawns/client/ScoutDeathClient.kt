@@ -24,6 +24,7 @@ import java.util.UUID
 /** An eligibility broadcast isn't a response to the player's click. */
 internal class ScoutRequestState(private val nanoTime: () -> Long = System::nanoTime) {
     private var requestedAt = 0L
+    private var watchCloneAt: Long? = null
     var status: ScoutStatusPacket? = null
         private set
 
@@ -51,9 +52,20 @@ internal class ScoutRequestState(private val nanoTime: () -> Long = System::nano
 
     fun watchTimedOut(): Boolean = status?.pending == true && nanoTime() - requestedAt >= 5_000_000_000L
 
+    fun watchCloned() { watchCloneAt = nanoTime() }
+
+    // The WATCH reply follows the death-site teleport. Never hold the view for the
+    // full request timeout if the server stalls after the native respawn.
+    fun awaitingWatchPosition(entering: UUID?): Boolean {
+        val cloned = watchCloneAt ?: return false
+        return entering != null && status?.episode == entering && status?.pending == true &&
+            nanoTime() - cloned < 250_000_000L
+    }
+
     fun begin(): UUID? {
         val current = status ?: return null
         if (!current.available || current.pending) return null
+        watchCloneAt = null
         requestedAt = nanoTime()
         status = current.copy(pending = true, error = "")
         return current.episode
@@ -70,6 +82,7 @@ object ScoutDeathClient : ScoutDeathAction {
     private var releaseKey = false
     private var awaitingChoice = false
     private var heldDeath: DeathScreen? = null
+    private var holdingFrame = false
     private var offerGrace = 0
     private var restoring = false
     private var shiftAtPress: Boolean? = null
@@ -80,7 +93,9 @@ object ScoutDeathClient : ScoutDeathAction {
         // The death screen can be temporarily replaced (e.g. the quit confirmation).
         // Retire the episode on actual player replacement, not on a screen change.
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.Clone::class.java) {
-            if (entering == null && watch == null) {
+            if (entering != null && it.oldPlayer.level() === it.newPlayer.level()) {
+                requestState.watchCloned()
+            } else if (entering == null && watch == null) {
                 heldDeath = null
                 retireEpisode()
             }
@@ -96,7 +111,26 @@ object ScoutDeathClient : ScoutDeathAction {
             }
         }
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, TickEvent.ClientTickEvent::class.java, ::tick)
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.LOWEST, false, TickEvent.RenderTickEvent::class.java, ::renderTick)
         registered = true
+    }
+
+    // In 1.20.1 Forge brackets GameRenderer.render with these events. Skip only
+    // that draw: Minecraft still presents the previous target and processes packets.
+    private fun renderTick(event: TickEvent.RenderTickEvent) {
+        if (event.phase == TickEvent.Phase.END) {
+            if (holdingFrame) {
+                Minecraft.getInstance().noRender = false
+                holdingFrame = false
+            }
+            return
+        }
+        if (!requestState.awaitingWatchPosition(entering)) return
+        val mc = Minecraft.getInstance()
+        if (!mc.noRender && mc.player != null && mc.screen == null && mc.overlay == null) {
+            mc.noRender = true
+            holdingFrame = true
+        }
     }
 
     // Cancel before init/render, not after a round trip with the modal already visible.

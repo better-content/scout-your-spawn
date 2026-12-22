@@ -8,6 +8,7 @@ import net.minecraft.commands.Commands
 import net.minecraft.commands.arguments.EntityArgument
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.core.particles.ParticleTypes
 import net.minecraft.core.registries.Registries
 import net.minecraft.resources.ResourceKey
 import net.minecraft.resources.ResourceLocation
@@ -70,10 +71,21 @@ object PersonalRespawnService {
             val level = resolveLevel(server, point.dim) ?: continue
             val base = BlockPos(point.x, point.y - 1, point.z)
             if (!level.hasChunkAt(base) || !level.getBlockState(base).`is`(RespawnMarker.BLOCK.get())) continue
-            // Walk one narrow column in half-block steps; overlapping sparks leave a rising trail.
-            val height = (level.gameTime / 3 % 16) * 0.5
-            level.sendParticles(net.minecraft.core.particles.ParticleTypes.END_ROD,
-                point.x + 0.5, point.y + height, point.z + 0.5, 0, 0.0, 0.012, 0.0, 1.0)
+            // Replace the first three sparks of each ascent, keeping one emission per step.
+            val step = (level.gameTime / 3 % 16).toInt()
+            val x = point.x + 0.5
+            val z = point.z + 0.5
+            when (step) {
+                0, 1 -> {
+                    val offset = if (step == 0) 0.3 else -0.3
+                    level.sendParticles(ParticleTypes.SOUL_FIRE_FLAME,
+                        x + offset, point.y + 0.08, z - offset, 0, -offset * 0.08, 0.025, offset * 0.08, 1.0)
+                }
+                2 -> level.sendParticles(ParticleTypes.SCULK_SOUL,
+                    x, point.y + 0.55, z, 0, 0.0, 0.06, 0.0, 1.0)
+                else -> level.sendParticles(ParticleTypes.END_ROD,
+                    x, point.y + step * 0.5, z, 0, 0.0, 0.012, 0.0, 1.0)
+            }
         }
     }
 

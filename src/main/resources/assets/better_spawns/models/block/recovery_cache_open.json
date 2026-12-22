@@ -1,0 +1,4 @@
+{
+  "parent": "better_spawns:block/recovery_cache",
+  "textures": { "top": "minecraft:block/barrel_top_open" }
+}

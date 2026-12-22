@@ -16,7 +16,12 @@ import net.minecraft.world.item.ItemStack
 import net.minecraft.world.level.Level
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.block.BaseEntityBlock
+import net.minecraft.util.RandomSource
+import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.level.block.entity.ContainerOpenersCounter
+import net.minecraft.world.level.block.state.StateDefinition
+import net.minecraft.world.level.block.state.properties.BlockStateProperties
 import net.minecraft.world.level.block.RenderShape
 import net.minecraft.world.level.block.entity.BaseContainerBlockEntity
 import net.minecraft.world.level.block.entity.BlockEntity
@@ -42,6 +47,15 @@ object RecoveryCache {
 
     class CacheBlock : BaseEntityBlock(BlockBehaviour.Properties.copy(Blocks.OBSIDIAN)
         .strength(-1f, 3_600_000f).noLootTable().pushReaction(PushReaction.BLOCK)) {
+        init {
+            registerDefaultState(defaultBlockState().setValue(BlockStateProperties.OPEN, false))
+        }
+        override fun createBlockStateDefinition(builder: StateDefinition.Builder<Block, BlockState>) {
+            builder.add(BlockStateProperties.OPEN)
+        }
+        override fun tick(state: BlockState, level: ServerLevel, pos: BlockPos, random: RandomSource) {
+            (level.getBlockEntity(pos) as? CacheEntity)?.recheckOpeners()
+        }
         override fun newBlockEntity(pos: BlockPos, state: BlockState): BlockEntity = CacheEntity(pos, state)
         override fun getRenderShape(state: BlockState): RenderShape = RenderShape.MODEL
         override fun use(state: BlockState, level: Level, pos: BlockPos, player: Player,
@@ -61,6 +75,30 @@ object RecoveryCache {
         var page: Int = -1
             private set
         fun identify(id: UUID, index: Int) { recoveryId = id; page = index; setChanged() }
+
+        private val openers = object : ContainerOpenersCounter() {
+            override fun onOpen(level: Level, pos: BlockPos, state: BlockState) {
+                level.setBlock(pos, state.setValue(BlockStateProperties.OPEN, true), Block.UPDATE_CLIENTS)
+            }
+            override fun onClose(level: Level, pos: BlockPos, state: BlockState) {
+                level.setBlock(pos, state.setValue(BlockStateProperties.OPEN, false), Block.UPDATE_CLIENTS)
+            }
+            override fun openerCountChanged(level: Level, pos: BlockPos, state: BlockState, old: Int, new: Int) = Unit
+            override fun isOwnContainer(player: Player): Boolean =
+                (player.containerMenu as? ChestMenu)?.container === this@CacheEntity
+        }
+        override fun startOpen(player: Player) {
+            val server = level as? ServerLevel ?: return
+            if (!isRemoved && !player.isSpectator) openers.incrementOpeners(player, server, blockPos, blockState)
+        }
+        override fun stopOpen(player: Player) {
+            val server = level as? ServerLevel ?: return
+            if (!isRemoved && !player.isSpectator) openers.decrementOpeners(player, server, blockPos, blockState)
+        }
+        fun recheckOpeners() {
+            val server = level as? ServerLevel ?: return
+            if (!isRemoved) openers.recheckOpeners(server, blockPos, blockState)
+        }
 
         private fun inventory(): NonNullList<ItemStack>? {
             val serverLevel = level as? ServerLevel ?: return null

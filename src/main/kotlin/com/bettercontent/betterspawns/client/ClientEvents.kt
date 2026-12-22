@@ -1,6 +1,8 @@
 package com.bettercontent.betterspawns.client
 
 import com.bettercontent.betterspawns.ClassSelectorMod
+import com.bettercontent.betterspawns.respawn.RecoveryCache
+import net.minecraftforge.client.event.RegisterColorHandlersEvent
 import com.bettercontent.betterspawns.embark.SelectionMode
 import com.bettercontent.betterspawns.integration.DoorBridgeAvailability
 import com.bettercontent.gameplaynotices.PersistentNotices
@@ -20,6 +22,12 @@ import org.lwjgl.glfw.GLFW
 
 @Mod.EventBusSubscriber(modid = ClassSelectorMod.MOD_ID, value = [Dist.CLIENT], bus = Mod.EventBusSubscriber.Bus.MOD)
 object ClientModEvents {
+    @JvmStatic
+    @SubscribeEvent
+    fun registerCacheTint(event: RegisterColorHandlersEvent.Block) {
+        event.register({ _, _, _, _ -> 0x52EADD }, RecoveryCache.BLOCK.get())
+    }
+
     val openClassMenuKey: KeyMapping = KeyMapping(
         "key.better_spawns.open_menu",
         InputConstants.Type.KEYSYM,
