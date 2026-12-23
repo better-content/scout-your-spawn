@@ -65,7 +65,7 @@ open <targets> | resetrespawn <targets> | reload | help"""
             server.playerList.players.forEach { player ->
                 ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, sync)
             }
-            ctx.source.reply("Reloaded Better Spawns selection data: ${selection.mode}.")
+            ctx.source.reply("Reloaded Scout Your Spawn selection data: ${selection.mode}.")
         })
 
     private fun playerCommand(name: String, action: (ServerPlayer) -> String) = literal(name)

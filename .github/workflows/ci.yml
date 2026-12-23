@@ -19,7 +19,7 @@ jobs:
       - name: Check out pinned provider baseline
         uses: actions/checkout@v4
         with:
-          repository: better-content/better-content-modpack
+          repository: good-content-modpack/good-content-modpack
           ref: 3f542aa430841fb5ce68e9ae9bc4d011fe5011cd
           path: build/ci-pack-baseline
           sparse-checkout: |

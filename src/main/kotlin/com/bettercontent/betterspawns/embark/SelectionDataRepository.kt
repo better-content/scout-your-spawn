@@ -50,7 +50,7 @@ object SelectionDataRepository {
     fun load(server: MinecraftServer): SelectionData {
         val configured = EmbarkConfigRepository.load()
         if (configured.mode == SelectionMode.PROGRESSION && !ModList.get().isLoaded("better_world_management")) {
-            logger.warn("Better Spawns progression mode configured without better_world_management; using spawn-only selection")
+            logger.warn("Scout Your Spawn progression mode configured without better_world_management; using spawn-only selection")
             return spawnOnlyFallback(configured).also { cached = it }
         }
         if (configured.mode != SelectionMode.PROGRESSION) {
@@ -134,5 +134,5 @@ object SelectionDataRepository {
         return SelectionData(policy.mode, effectiveKits, effectiveEmbark, policy.starterSchematicannon)
     }
 
-    fun getOrLoad(): SelectionData = cached ?: error("Better Spawns selection data was not loaded during server startup")
+    fun getOrLoad(): SelectionData = cached ?: error("Scout Your Spawn selection data was not loaded during server startup")
 }
