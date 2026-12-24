@@ -8,7 +8,7 @@ import java.util.function.Supplier
 
 /** A request, never client permission to change spawn or handle items. */
 data class ScoutRequestPacket(val episode: UUID, val action: Action = Action.RELOCATE) {
-    // RELOCATE retains the death-screen Scout flow. SET_HERE is watch-only.
+    // Both entry points use RELOCATE. Reserve the old SET_HERE ordinal for explicit rejection.
     enum class Action { WATCH, RETURN, RELOCATE, SET_HERE }
     companion object {
         fun encode(packet: ScoutRequestPacket, buf: FriendlyByteBuf) { buf.writeUUID(packet.episode); buf.writeEnum(packet.action) }

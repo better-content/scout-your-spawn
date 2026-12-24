@@ -4,7 +4,6 @@ import com.bettercontent.betterspawns.ClassSelectorScope
 import com.bettercontent.betterspawns.embark.SelectionDataRepository
 import com.bettercontent.betterspawns.integration.OnboardingIntegration
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
-import com.bettercontent.betterspawns.network.RequestOpenMenuPacket
 import com.bettercontent.betterspawns.network.SelectionNoticePacket
 import com.bettercontent.betterspawns.network.SyncClassesPacket
 import com.mojang.brigadier.context.CommandContext
@@ -49,9 +48,8 @@ open <targets> | resetrespawn <targets> | reload | help"""
             .then(argument("pos", BlockPosArgument.blockPos()).executes(::setSpawn))))
         .then(playerCommand("scout") { player ->
             requireReady(player)
-            if (!service.isReselectingSpawn(player) && !service.beginSpawnReselection(player))
-                fail("Cannot switch player to spectator; spawn unchanged.")
-            ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, RequestOpenMenuPacket(true))
+            if (service.isReselectingSpawn(player)) service.openScouting(player, arrival = false)
+            else if (!service.beginSpawnReselection(player)) fail("Cannot switch player to spectator; spawn unchanged.")
             "Opened spawn reselection. Inventory unchanged."
         })
         .then(literal("marker").then(playerCommand("repair", ::repair)))

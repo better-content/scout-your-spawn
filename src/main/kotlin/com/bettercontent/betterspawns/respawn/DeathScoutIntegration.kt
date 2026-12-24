@@ -6,10 +6,7 @@ import com.bettercontent.betterspawns.network.ScoutRequestPacket.Action
 import net.minecraft.world.phys.Vec3
 import com.bettercontent.betterdeathsdoor.api.event.InjuryEvent
 import com.bettercontent.betterspawns.integration.DoorBridgeAvailability
-import com.bettercontent.betterspawns.integration.OnboardingIntegration
-import com.bettercontent.betterspawns.integration.OnboardingVisibilitySync
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
-import com.bettercontent.betterspawns.network.RequestOpenMenuPacket
 import com.bettercontent.betterspawns.network.ScoutStatusPacket
 import com.mojang.logging.LogUtils
 import net.minecraft.network.chat.Component
@@ -143,7 +140,6 @@ object DeathScoutIntegration {
         }
         player.persistentData.remove(RecoveryCustody.REQUESTED)
         player.persistentData.remove(RecoveryCustody.SCOUT_ORIGIN)
-        ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, RequestOpenMenuPacket(true))
         val location = player.persistentData.getString(RecoveryCustody.LOCATION)
         if (location.isNotEmpty()) player.sendSystemMessage(Component.literal("Public recovery cache: $location"))
         player.persistentData.remove(RecoveryCustody.LOCATION)
@@ -255,14 +251,11 @@ object DeathScoutIntegration {
             finishWatch(player, episode)
             return
         }
-        val landing = if (action == Action.SET_HERE) {
-            if (!watching) return
-            val previous = RecoveryCustody.previousSpawn(player) ?: return
-            PersonalRespawnService.watchLanding(player, previous) ?: run {
-                sendWatch(player, error = "Choose clear ground away from your old spawn, then try again.")
-                return
-            }
-        } else null
+        // Never use the watch camera as a landing site or debit gear for a retired action.
+        if (action != Action.RELOCATE) {
+            reject(player, episode, "Scout from home to choose a new spawn.")
+            return
+        }
         if (tag.getBoolean(RecoveryCustody.REQUESTED)) return // one request per episode
         if (tag.getBoolean(RecoveryCustody.FAILED)) {
             reject(player, episode, "Scout custody failed; normal Respawn remains available. See recovery location in chat.", false)
@@ -280,26 +273,6 @@ object DeathScoutIntegration {
                 tag.putBoolean(RecoveryCustody.FAILED, true)
                 reject(player, episode, "Scout couldn't secure the old spawn cache. Use Respawn.", false)
             }
-            return
-        }
-        if (landing != null) {
-            // Custody is idempotent. Never re-grant inventory if a later landing or mode change fails.
-            val location = tag.getString(RecoveryCustody.LOCATION)
-            if (location.isNotEmpty()) player.sendSystemMessage(Component.literal("Public recovery cache: $location"))
-            val committed = runCatching {
-                PersonalRespawnService.commitPreparedRespawnPoint(player, landing)
-            }.getOrElse { failure ->
-                log.warn("Could not commit death-watch landing for episode $episode", failure)
-                sendWatch(player, error = "Landing changed. Gear secured; choose another site or return.")
-                return
-            }
-            OnboardingIntegration.recordStartingSite(player, OnboardingIntegration.buildSpawnId(committed.point))
-            if (!PersonalRespawnService.releasePlayerFromSpectator(player)) {
-                sendWatch(player, error = "Spawn set; gear secured. Retry normal respawn to land.")
-                return
-            }
-            finishWatch(player, episode)
-            OnboardingVisibilitySync.sync(player.server)
             return
         }
         if (watching) {

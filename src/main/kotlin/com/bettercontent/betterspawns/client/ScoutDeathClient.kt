@@ -257,7 +257,7 @@ object ScoutDeathClient : ScoutDeathAction {
         if (!clicked) return
         if (relocate && !active.available) return
         awaitingChoice = true
-        val action = if (relocate) ScoutRequestPacket.Action.SET_HERE else ScoutRequestPacket.Action.RETURN
+        val action = if (relocate) ScoutRequestPacket.Action.RELOCATE else ScoutRequestPacket.Action.RETURN
         ClassSelectorNetwork.CHANNEL.sendToServer(ScoutRequestPacket(active.episode, action))
     }
 

@@ -3,6 +3,7 @@ package com.bettercontent.betterspawns.test
 import com.bettercontent.betterspawns.ClassSelectorMod
 import com.bettercontent.betterspawns.integration.OnboardingIntegration
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
+import com.bettercontent.betterspawns.network.FinalizeSelectionPacket
 import com.bettercontent.betterspawns.network.ScoutRequestPacket
 import com.bettercontent.betterspawns.network.ScoutStatusPacket
 import com.bettercontent.betterspawns.respawn.PersonalRespawnPoint
@@ -42,15 +43,15 @@ object DeathScoutGameTests {
     fun pairedTests(): List<TestFunction> {
         if (!ModList.get().isLoaded("better_deaths_door")) return emptyList()
         return listOf("immediate", "direct", "fail-closed", "watch-return", "watch-relocate",
-            "watch-set-here", "retry").map { scenario ->
+            "watch-set-here", "retry", "watch-home").map { scenario ->
             TestFunction("scout-$scenario", "deathscout.$scenario", "better_spawns:betterspawnsgametests.empty",
                 160, 0L, true) { request(it, scenario == "fail-closed", scenario == "immediate", scenario) }
         }
     }
 
     private fun request(helper: GameTestHelper, transientFailure: Boolean, immediate: Boolean, scenario: String) {
-        val setHere = scenario == "watch-set-here" || scenario == "retry"
-        val watch = scenario.startsWith("watch-") || setHere
+        val watch = scenario.startsWith("watch-") || scenario == "retry"
+        val confirmSite = scenario in setOf("watch-set-here", "retry", "watch-home")
         val level = helper.level
         val players = level.server.playerList
         val id = UUID.randomUUID()
@@ -75,11 +76,6 @@ object DeathScoutGameTests {
         val point = PersonalRespawnPoint(level.dimension().location().toString(), pos.x, pos.y, pos.z)
         val destination = pos.east(2)
         val chosen = point.copy(x = destination.x)
-        if (setHere) {
-            level.setBlockAndUpdate(destination.below(), Blocks.STONE.defaultBlockState())
-            level.setBlockAndUpdate(destination, Blocks.AIR.defaultBlockState())
-            level.setBlockAndUpdate(destination.above(), Blocks.AIR.defaultBlockState())
-        }
         PersonalRespawnService.setRespawnPoint(player, point)
         OnboardingIntegration.finalizeOnboarding(player, "spawn_only", OnboardingIntegration.buildSpawnId(point))
         player.setGameMode(GameType.SURVIVAL)
@@ -150,7 +146,6 @@ object DeathScoutGameTests {
             val episode = next.persistentData.getUUID(RecoveryCustody.EPISODE)
             val choice = when {
                 scenario == "watch-return" -> ScoutRequestPacket.Action.RETURN
-                setHere -> ScoutRequestPacket.Action.SET_HERE
                 else -> ScoutRequestPacket.Action.RELOCATE
             }
             fun send(packet: ScoutRequestPacket) {
@@ -159,18 +154,26 @@ object DeathScoutGameTests {
             }
             send(ScoutRequestPacket(UUID.randomUUID(), ScoutRequestPacket.Action.RELOCATE))
             helper.assertTrue(next.inventory.getItem(0).count == 17 && RecoveryCustody.watching(next), "Stale action changed watch")
-            if (scenario == "retry") {
-                // The cache needs the old feet block. Reject that landing before any debit.
-                next.setPos(pos.x + .5, pos.y + .5, pos.z + .5)
-                send(ScoutRequestPacket(episode, choice))
-                helper.assertTrue(RecoveryCustody.watching(next) && next.inventory.getItem(0).count == 17 &&
-                    PersonalRespawnService.getRespawnPoint(next) == point && level.getBlockEntity(pos) == null &&
-                    RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
-                    "Rejected landing must preserve watch, old spawn and retained inventory for an explicit retry")
+            if (confirmSite) {
+                // Prepare the landing column when the watcher arrives, not before the death delay.
+                level.setBlockAndUpdate(destination.below(), Blocks.STONE.defaultBlockState())
+                for (height in 0..2) level.setBlockAndUpdate(destination.above(height), Blocks.AIR.defaultBlockState())
+                val watched = if (scenario == "retry") pos else destination
+                next.setPos(watched.x + .5, watched.y + 1.5, watched.z + .5)
+                val camera = next.position()
+                send(ScoutRequestPacket(episode, ScoutRequestPacket.Action.SET_HERE))
+                helper.assertTrue(RecoveryCustody.watching(next) && next.position() == camera &&
+                    next.inventory.getItem(0).count == 17 && PersonalRespawnService.getRespawnPoint(next) == point &&
+                    level.getBlockEntity(pos) == null && RecoveryRecordData.get(level.server).records.values.none { it.owner == id },
+                    "Retired direct landing must preserve watch, old spawn and inventory without creating a cache")
+                next.setPos(destination.x + .5, destination.y + 1.5, destination.z + .5)
             }
-            if (setHere) next.setPos(destination.x + .5, destination.y + 1.5, destination.z + .5)
             send(ScoutRequestPacket(episode, choice))
             send(ScoutRequestPacket(episode, choice))
+            if (scenario == "watch-set-here") {
+                // A delayed Return from the same episode cannot cancel an accepted relocation.
+                send(ScoutRequestPacket(episode, ScoutRequestPacket.Action.RETURN))
+            }
         }
         if (transientFailure) step(135) {
             val tag = player.persistentData
@@ -210,27 +213,45 @@ object DeathScoutGameTests {
                 helper.succeed()
                 return@step
             }
-            if (setHere) {
-                val record = RecoveryRecordData.get(level.server).records.values.single { it.owner == id }
-                val cache = level.getBlockEntity(pos) as? RecoveryCache.CacheEntity
-                helper.assertTrue(record.pages.single() == pos && cache?.recoveryId == record.id &&
-                    cache.getItem(0).count == 17 && next.inventory.items.none { it.`is`(Items.DIAMOND) },
-                    "Exactly one transfer to the old spawn must survive a duplicate request")
-                helper.assertTrue(next.gameMode.gameModeForPlayer == GameType.SURVIVAL && !next.abilities.flying &&
-                    !PersonalRespawnService.isReselectingSpawn(next) && next.blockPosition() == destination &&
-                    next.respawnPosition == destination && PersonalRespawnService.getRespawnPoint(next) == chosen &&
-                    OnboardingIntegration.getStartingSite(next) == OnboardingIntegration.buildSpawnId(chosen),
-                    "Shift+K must commit the watched site and land in survival without another selection")
-                cleanup()
-                helper.succeed()
-                return@step
-            }
             helper.assertTrue(next.isSpectator && PersonalRespawnService.isReselectingSpawn(next),
                 "Scout must enter spawn reselection, not ordinary Survival")
             val record = RecoveryRecordData.get(level.server).records.values.single { it.owner == id }
             val shell = level.getBlockEntity(record.pages.single()) as? RecoveryCache.CacheEntity
             helper.assertTrue(shell?.recoveryId == record.id && shell.getItem(0).count == 17 &&
                 next.inventory.items.none { it.`is`(Items.DIAMOND) }, "Only the recovery cache may retain the gear")
+            if (confirmSite) {
+                helper.assertTrue(next.blockPosition() == pos.above() && record.pages.single() == pos &&
+                    !PersonalRespawnService.hasRespawnPoint(next), "Scouting must start over the home cache, not at the watch camera")
+                fun confirm() {
+                    val packet = FinalizeSelectionPacket.spawnOnly(point.dim, next.blockX, next.blockY, next.blockZ)
+                    next.connection.handleCustomPayload(ClassSelectorNetwork.CHANNEL.toVanillaPacket(packet,
+                        NetworkDirection.PLAY_TO_SERVER) as ServerboundCustomPayloadPacket)
+                }
+                if (scenario == "watch-home") {
+                    confirm()
+                    helper.assertTrue(next.isSpectator && PersonalRespawnService.isReselectingSpawn(next) &&
+                        shell?.getItem(0)?.count == 17, "Confirming on the cache must leave scouting and custody intact")
+                }
+                next.setPos(destination.x + .5, destination.y + 1.5, destination.z + .5)
+                if (scenario == "retry") {
+                    level.setBlockAndUpdate(destination.below(), Blocks.BEDROCK.defaultBlockState())
+                    confirm()
+                    helper.assertTrue(next.isSpectator && PersonalRespawnService.isReselectingSpawn(next) &&
+                        !PersonalRespawnService.hasRespawnPoint(next) && level.getBlockState(destination.below()).`is`(Blocks.BEDROCK) &&
+                        shell?.getItem(0)?.count == 17 && next.inventory.items.none { it.`is`(Items.DIAMOND) },
+                        "Rejected site must leave the terrain and home cache intact for an explicit retry")
+                    level.setBlockAndUpdate(destination.below(), Blocks.STONE.defaultBlockState())
+                }
+                confirm()
+                helper.assertTrue(next.gameMode.gameModeForPlayer == GameType.SURVIVAL && !next.abilities.flying &&
+                    !PersonalRespawnService.isReselectingSpawn(next) && next.blockPosition() == destination &&
+                    next.respawnPosition == destination && PersonalRespawnService.getRespawnPoint(next) == chosen &&
+                    OnboardingIntegration.getStartingSite(next) == OnboardingIntegration.buildSpawnId(chosen) &&
+                    shell?.getItem(0)?.count == 17 && next.inventory.items.none { it.`is`(Items.DIAMOND) },
+                    "Expected survival at $destination with cached gear; got ${next.blockPosition()}, " +
+                        "spawn=${next.respawnPosition}, ground=${level.getBlockState(destination.below())}, " +
+                        "feet=${level.getBlockState(destination)}, head=${level.getBlockState(destination.above())}")
+            }
             cleanup()
             helper.succeed()
         }

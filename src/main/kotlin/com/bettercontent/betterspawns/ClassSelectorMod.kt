@@ -7,13 +7,11 @@ import com.bettercontent.betterspawns.respawn.RecoveryCustody
 import com.bettercontent.betterspawns.integration.OnboardingVisibilitySync
 import com.bettercontent.betterspawns.embark.SelectionDataRepository
 import com.bettercontent.betterspawns.network.ClassSelectorNetwork
-import com.bettercontent.betterspawns.network.RequestOpenMenuPacket
 import com.bettercontent.betterspawns.network.SyncClassesPacket
 import com.bettercontent.betterspawns.respawn.PersonalRespawnService
 import com.bettercontent.betterspawns.respawn.RespawnMarker
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext
 import net.minecraft.server.level.ServerPlayer
-import net.minecraft.world.level.GameType
 import net.minecraftforge.event.OnDatapackSyncEvent
 import net.minecraftforge.event.entity.player.PlayerEvent
 import net.minecraftforge.event.entity.player.PlayerEvent.PlayerLoggedInEvent
@@ -85,8 +83,11 @@ object ServerEvents {
         }
 
         if (!OnboardingIntegration.hasCompletedOnboarding(player)) {
-            player.setGameMode(GameType.SPECTATOR)
-            ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, RequestOpenMenuPacket())
+            // An unfinished first scout rejoins in spectator mode at its saved position.
+            val arriving = !player.isSpectator
+            if (PersonalRespawnService.enterSpectator(player)) {
+                PersonalRespawnService.openScouting(player, arrival = arriving)
+            }
             return
         }
 
@@ -95,8 +96,9 @@ object ServerEvents {
             player.persistentData.remove(RecoveryCustody.WATCH)
         }
         if (PersonalRespawnService.isReselectingSpawn(player)) {
-            player.setGameMode(GameType.SPECTATOR)
-            ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, RequestOpenMenuPacket(true))
+            if (PersonalRespawnService.enterSpectator(player)) {
+                PersonalRespawnService.openScouting(player, arrival = false)
+            }
         } else {
             PersonalRespawnService.releasePlayerFromSpectator(player)
         }

@@ -44,6 +44,16 @@ object ClientModEvents {
 @Mod.EventBusSubscriber(modid = ClassSelectorMod.MOD_ID, value = [Dist.CLIENT])
 object ClientForgeEvents {
     private const val INSTRUCTION_BACKGROUND = 0xB80A0D12.toInt()
+    private var waitingForKeyRelease = false
+
+    internal fun onScoutOpened(arrival: Boolean) {
+        // The same key starts scouting and confirms a site. Discard the opening press,
+        // including any repeats queued while the server was handling the transition.
+        val key = ClientModEvents.openClassMenuKey
+        while (key.consumeClick()) Unit
+        waitingForKeyRelease = key.isDown
+        ScoutArrival.reset(arrival)
+    }
 
     @JvmStatic
     @SubscribeEvent
@@ -58,16 +68,22 @@ object ClientForgeEvents {
             ScoutTargets.clear()
             OnboardingPlayerVisibility.clear(mc)
             ClassSelectionState.reset()
+            ScoutArrival.reset()
             return
         }
 
         OnboardingPlayerVisibility.tick(mc)
+        ScoutArrival.tick(mc)
         if (ClassSelectionState.noticeTicksRemaining > 0) {
             ClassSelectionState.noticeTicksRemaining--
             if (ClassSelectionState.noticeTicksRemaining == 0) ClassSelectionState.noticeText = null
         }
 
-        if (ClassSelectionState.activeInCurrentWorld && ClassSelectionState.selectionRequired && ClientModEvents.openClassMenuKey.consumeClick()) {
+        val key = ClientModEvents.openClassMenuKey
+        if (waitingForKeyRelease) {
+            while (key.consumeClick()) Unit
+            waitingForKeyRelease = key.isDown
+        } else if (ClassSelectionState.activeInCurrentWorld && ClassSelectionState.selectionRequired && key.consumeClick()) {
             if (Screen.hasShiftDown()) {
                 when (ClassSelectionState.selectionMode) {
                     SelectionMode.NONE -> ClientOnboardingActions.submitSpawnOnly(mc)

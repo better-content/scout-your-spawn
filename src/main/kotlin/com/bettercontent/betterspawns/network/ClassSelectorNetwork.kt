@@ -12,7 +12,7 @@ import java.util.function.Function
 import java.util.function.Supplier
 
 object ClassSelectorNetwork {
-    private const val PROTOCOL = "8"
+    private const val PROTOCOL = "9"
     val CHANNEL: SimpleChannel = NetworkRegistry.newSimpleChannel(
         ResourceLocation.fromNamespaceAndPath(ClassSelectorMod.MOD_ID, "main"),
         { PROTOCOL },
@@ -38,7 +38,7 @@ object ClassSelectorNetwork {
                 .add()
         }
 
-        registerMessage(RequestOpenMenuPacket::class.java, RequestOpenMenuPacket::encode, RequestOpenMenuPacket::decode, RequestOpenMenuPacket::handle)
+        registerMessage(RequestOpenMenuPacket::class.java, RequestOpenMenuPacket::encode, RequestOpenMenuPacket::decode, RequestOpenMenuPacket::handle, NetworkDirection.PLAY_TO_CLIENT)
         registerMessage(FinalizeSelectionPacket::class.java, FinalizeSelectionPacket::encode, FinalizeSelectionPacket::decode, FinalizeSelectionPacket::handle)
         registerMessage(SyncClassesPacket::class.java, SyncClassesPacket::encode, SyncClassesPacket::decode, SyncClassesPacket::handle)
         registerMessage(SyncOnboardingPlayersPacket::class.java, SyncOnboardingPlayersPacket::encode, SyncOnboardingPlayersPacket::decode, SyncOnboardingPlayersPacket::handle)

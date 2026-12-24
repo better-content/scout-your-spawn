@@ -111,11 +111,7 @@ object PersonalRespawnEvents {
                                 .executes { ctx ->
                                     val targets = EntityArgument.getPlayers(ctx, "targets")
                                     targets.forEach { player ->
-                                        PersonalRespawnService.beginSpawnReselection(player)
-                                        ClassSelectorNetwork.CHANNEL.send(
-                                            PacketDistributor.PLAYER.with { player },
-                                            RequestOpenMenuPacket(true)
-                                        )
+                                        if (!PersonalRespawnService.beginSpawnReselection(player)) return@forEach
                                         ClassSelectorNetwork.CHANNEL.send(
                                             PacketDistributor.PLAYER.with { player },
                                             SelectionNoticePacket("Scout in spectator, then hold Shift and press the \"Open Scout Your Spawn\" key to set your new spawn.", false)

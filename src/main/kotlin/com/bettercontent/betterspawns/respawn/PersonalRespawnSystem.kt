@@ -3,6 +3,9 @@ package com.bettercontent.betterspawns.respawn
 import com.bettercontent.betterspawns.ClassSelectorMod
 import com.bettercontent.betterspawns.ClassSelectorScope
 import com.bettercontent.betterspawns.integration.OnboardingIntegration
+import com.bettercontent.betterspawns.network.ClassSelectorNetwork
+import com.bettercontent.betterspawns.network.RequestOpenMenuPacket
+import net.minecraftforge.network.PacketDistributor
 import com.mojang.brigadier.Command
 import net.minecraft.commands.Commands
 import net.minecraft.commands.arguments.EntityArgument
@@ -124,29 +127,24 @@ object PersonalRespawnService {
         if (abs(requestedPoint.x - player.blockX) > 1 || abs(requestedPoint.y - player.blockY) > 1 || abs(requestedPoint.z - player.blockZ) > 1) return null
 
         val level = player.serverLevel()
-        val resolved = resolveRespawnPoint(level, requestedPoint) ?: return null
-        return PreparedRespawnPoint(resolved, sitePrepared = false, locationAdjusted = resolved != requestedPoint)
-    }
-
-    /** Resolve the landing below the server's free camera before touching retained gear. */
-    internal fun watchLanding(player: ServerPlayer, previous: PersonalRespawnPoint): PreparedRespawnPoint? {
-        val level = player.serverLevel()
-        if (player.camera !== player || !level.worldBorder.isWithinBounds(player.blockPosition()) ||
-            !level.hasChunkAt(player.blockPosition()) || getRespawnPoint(player) != previous) return null
-        val here = PersonalRespawnPoint(dimensionId(level), player.blockX, player.blockY, player.blockZ)
-        val landing = validateOnboardingRespawnPoint(player, here) ?: return null
-        val point = landing.point
-        // The cache occupies the old feet block. Never replace it with a marker or clear it for headroom.
-        if (point.dim == previous.dim && point.x == previous.x && point.z == previous.z &&
-            abs(point.y - previous.y) <= 1) return null
-        val feet = BlockPos(point.x, point.y, point.z)
-        val floor = level.getBlockState(feet.below())
-        if (floor.hasBlockEntity() || (!floor.`is`(RespawnMarker.BLOCK.get()) && floor.getDestroySpeed(level, feet.below()) < 0f)) return null
-        for (pos in listOf(feet, feet.above())) {
-            val state = level.getBlockState(pos)
-            if (!state.canBeReplaced() || state.hasBlockEntity() || !state.fluidState.isEmpty) return null
+        val reselecting = isReselectingSpawn(player)
+        if (reselecting) {
+            val target = BlockPos(requestedPoint.x, requestedPoint.y, requestedPoint.z)
+            if (player.camera !== player || !level.worldBorder.isWithinBounds(target) || !level.hasChunkAt(target)) return null
         }
-        return landing
+        val resolved = resolveRespawnPoint(level, requestedPoint) ?: return null
+        if (reselecting) {
+            // The home cache already exists. Keep the former watch landing's terrain safeguards
+            // here, at the actual confirmation, in addition to resolveRespawnPoint's cache check.
+            val feet = BlockPos(resolved.x, resolved.y, resolved.z)
+            val floor = level.getBlockState(feet.below())
+            if (floor.hasBlockEntity() || (!floor.`is`(RespawnMarker.BLOCK.get()) && floor.getDestroySpeed(level, feet.below()) < 0f)) return null
+            for (pos in listOf(feet, feet.above())) {
+                val state = level.getBlockState(pos)
+                if (!state.canBeReplaced() || state.hasBlockEntity() || !state.fluidState.isEmpty) return null
+            }
+        }
+        return PreparedRespawnPoint(resolved, sitePrepared = false, locationAdjusted = resolved != requestedPoint)
     }
 
     fun commitPreparedRespawnPoint(player: ServerPlayer, approved: PreparedRespawnPoint): PreparedRespawnPoint {
@@ -174,6 +172,11 @@ object PersonalRespawnService {
 
     fun enterSpectator(player: ServerPlayer): Boolean = player.isSpectator || player.setGameMode(GameType.SPECTATOR)
 
+    internal fun openScouting(player: ServerPlayer, arrival: Boolean) {
+        ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
+            RequestOpenMenuPacket(spawnOnly = isReselectingSpawn(player), arrival = arrival))
+    }
+
     fun beginSpawnReselection(player: ServerPlayer, previousSpawn: PersonalRespawnPoint? = null): Boolean {
         // Death Scout uses the predeath personal spawn; admin reset keeps the original
         // shared-spawn entry. Resolve the destination before clearing the saved spawn.
@@ -199,6 +202,7 @@ object PersonalRespawnService {
             val spawn = overworld.sharedSpawnPos
             player.teleportTo(overworld, spawn.x + 0.5, spawn.y + 1.0, spawn.z + 0.5, player.yRot, player.xRot)
         }
+        openScouting(player, arrival = true)
         return true
     }
 
