@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.goodcontent.scoutyourspawn.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "scout_your_spawn.refmap.json",
+  "mixins": [
+    "ServerLevelMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

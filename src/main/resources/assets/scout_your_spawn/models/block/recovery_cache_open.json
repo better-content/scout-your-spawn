@@ -1,0 +1,4 @@
+{
+  "parent": "scout_your_spawn:block/recovery_cache",
+  "textures": { "top": "minecraft:block/barrel_top_open" }
+}

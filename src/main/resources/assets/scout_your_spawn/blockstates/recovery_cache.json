@@ -1,0 +1,6 @@
+{
+  "variants": {
+    "open=false": { "model": "scout_your_spawn:block/recovery_cache" },
+    "open=true": { "model": "scout_your_spawn:block/recovery_cache_open" }
+  }
+}

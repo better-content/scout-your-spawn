@@ -17,8 +17,8 @@ plugins {
 }
 
 mixin {
-    add(sourceSets.main.get(), "better_spawns.refmap.json")
-    config("better_spawns.mixins.json")
+    add(sourceSets.main.get(), "scout_your_spawn.refmap.json")
+    config("scout_your_spawn.mixins.json")
 }
 
 // MixinGradle consumes these AP sidecars during reobfuscation but does not track
@@ -30,7 +30,7 @@ tasks.named<JavaCompile>("compileJava") {
     options.isIncremental = false
 }
 
-group = "com.bettercontent"
+group = "com.goodcontent"
 version = property("mod_version") as String
 
 base {
@@ -106,12 +106,12 @@ dependencies {
     implementation("thedarkcolour:kotlinforforge:${property("kotlinforforge_version")}")
     compileOnly(fg.deobf(curiosApiNotation))
     runtimeOnly(fg.deobf("top.theillusivec4.curios:curios-forge:${property("curios_version")}"))
-    compileOnly(files(betterContentJar("better-world-management", "better-world-management-0.1.0.jar")))
-    compileOnly(files(betterContentJar("better-gameplay-notices", "better-gameplay-notices-1.0.1.jar")))
+    compileOnly(files(betterContentJar("lineage-world-succession-and-inheritance", "lineage-world-succession-and-inheritance-0.1.0.jar")))
+    compileOnly(files(betterContentJar("hud-notification-library", "hud-notification-library-1.0.1.jar")))
     // Paired Door API; classes override permits compilation without packaging a runtime JAR.
     val doorClasses = providers.gradleProperty("bcDeathsDoorClasses").orNull
     compileOnly(files(if (doorClasses == null)
-        betterContentJar("better-deaths-door", "better-deaths-door-1.0.0.jar")
+        betterContentJar("deaths-door-injuries-and-treatment", "deaths-door-injuries-and-treatment-1.0.0.jar")
     else file(doorClasses).also { require(it.isDirectory) { "bcDeathsDoorClasses must name compiled Door classes" } }))
     runtimeOnly(deobf("com.simibubi.create:create-${property("minecraft_version")}:${property("create_version")}:slim"))
     runtimeOnly(deobf("net.createmod.ponder:Ponder-Forge-${property("minecraft_version")}:${property("ponder_version")}"))
@@ -142,7 +142,7 @@ tasks.named<JavaCompile>("compileJava") {
 tasks.named<Jar>("jar") {
     dependsOn(tasks.named("compileJava"))
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
-    from(generatedRefmap) { rename { "better_spawns.refmap.json" } }
+    from(generatedRefmap) { rename { "scout_your_spawn.refmap.json" } }
     finalizedBy("reobfJar")
 }
 
@@ -154,19 +154,19 @@ val verifyRuntimeRefmap by tasks.registering {
     inputs.file(runtimeJar)
     doLast {
         ZipFile(runtimeJar.get().asFile).use { zip ->
-            val configEntry = zip.getEntry("better_spawns.mixins.json")
-                ?: throw GradleException("Runtime JAR is missing better_spawns.mixins.json")
+            val configEntry = zip.getEntry("scout_your_spawn.mixins.json")
+                ?: throw GradleException("Runtime JAR is missing scout_your_spawn.mixins.json")
             val config = zip.getInputStream(configEntry).reader().use { JsonSlurper().parse(it) } as Map<*, *>
-            check(config["refmap"] == "better_spawns.refmap.json") { "Runtime config does not declare the generated refmap" }
-            val entry = zip.getEntry("better_spawns.refmap.json")
-                ?: throw GradleException("Runtime JAR is missing better_spawns.refmap.json")
+            check(config["refmap"] == "scout_your_spawn.refmap.json") { "Runtime config does not declare the generated refmap" }
+            val entry = zip.getEntry("scout_your_spawn.refmap.json")
+                ?: throw GradleException("Runtime JAR is missing scout_your_spawn.refmap.json")
             val refmap = zip.getInputStream(entry).reader().use { JsonSlurper().parse(it) } as Map<*, *>
             val data = refmap["data"] as? Map<*, *>
                 ?: throw GradleException("Runtime refmap has no production mapping environments")
             for (mappings in listOf(refmap["mappings"], data["searge"])) {
                 val types = mappings as? Map<*, *>
                     ?: throw GradleException("Runtime refmap has no default/searge mapping table")
-                val daylight = types["com/bettercontent/betterspawns/mixin/ServerLevelMixin"] as? Map<*, *>
+                val daylight = types["com/goodcontent/scoutyourspawn/mixin/ServerLevelMixin"] as? Map<*, *>
                     ?: throw GradleException("Runtime refmap has no ServerLevelMixin mappings")
                 check(daylight["tickTime"] == "Lnet/minecraft/server/level/ServerLevel;m_8809_()V"
                         && daylight["Lnet/minecraft/server/level/ServerLevel;setDayTime(J)V"]

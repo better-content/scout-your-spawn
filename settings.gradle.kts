@@ -16,4 +16,4 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "better-spawns"
+rootProject.name = "scout-your-spawn"
