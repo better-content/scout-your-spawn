@@ -24,6 +24,10 @@ import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.network.PacketDistributor
 import java.util.UUID
 
+/** Repair a snap back to the native respawn, never pull a freely flying watcher back. */
+internal fun watchSnappedHome(homeDistanceSquared: Double, impactDistanceSquared: Double): Boolean =
+    homeDistanceSquared <= 4.0 && impactDistanceSquared > 16.0
+
 /** Never grant flight based on a packet or saved marker alone. */
 internal fun restoreWatchFlight(player: Player) {
     if (!player.isSpectator || !player.isAlive) return
@@ -211,6 +215,8 @@ object DeathScoutIntegration {
             reject(old, episode, "Spectating unavailable. Use Respawn.")
             return
         }
+        val home = next.position()
+        val homeLevel = next.serverLevel()
         val impulse = if (RecoveryCustody.watching(next) && PersonalRespawnService.enterSpectator(next))
             DeathSpectator.enter(old, next) else null
         if (impulse == null) {
@@ -218,6 +224,26 @@ object DeathScoutIntegration {
             if (next.isSpectator) PersonalRespawnService.releasePlayerFromSpectator(next)
             else PersonalRespawnService.handleRespawn(next)
             return
+        }
+        // Native respawn first sends the personal spawn. Finish moving the connection and
+        // its chunk tracking to the impact before the watch HUD releases the held frame.
+        if (next.serverLevel() === homeLevel && next.position().distanceToSqr(home) > 16.0) {
+            val impact = next.position()
+            next.connection.resetPosition()
+            homeLevel.chunkSource.move(next)
+            RespawnTaskScheduler.schedule(next.server, 1) { server ->
+                // One authoritative resync after the replacement tick. K, Shift+K, a new
+                // episode, a dimension change or reconnect must invalidate this task.
+                val current = server.playerList.getPlayer(next.uuid) ?: return@schedule
+                if (current !== next || current.serverLevel() !== homeLevel || !current.isAlive ||
+                    !current.isSpectator || !RecoveryCustody.watching(current) ||
+                    !current.persistentData.hasUUID(RecoveryCustody.EPISODE) ||
+                    current.persistentData.getUUID(RecoveryCustody.EPISODE) != episode) return@schedule
+                val target = if (watchSnappedHome(current.position().distanceToSqr(home),
+                        current.position().distanceToSqr(impact))) impact else current.position()
+                current.connection.teleport(target.x, target.y, target.z, current.yRot, current.xRot)
+                current.connection.resetPosition()
+            }
         }
         sendWatch(next, impulse)
         val end = System.nanoTime()
